@@ -1,0 +1,56 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer U1P { float v[]; } u1p[3];
+layout(std430, set = 0, binding = 1) readonly  buffer U1Q { float v[]; } u1q[3];
+layout(std430, set = 0, binding = 2) writeonly buffer U4  { float v[]; } u4;
+
+layout(push_constant) uniform Push {
+    int qx;
+    int qy;
+} pc;
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= VI_DIM_X || y >= VI_DIM_Y)
+        return;
+
+    int gidx = y * VI_DIM_X + x;
+
+    int  px     = x + pc.qx;
+    int  py     = y + pc.qy;
+    bool inside = (px >= 0 && px < VI_DIM_X && py >= 0 && py < VI_DIM_Y);
+    int  qidx   = inside ? (py * VI_DIM_X + px) : 0;
+    float w     = inside ? 1.0 : 0.0;
+
+    float val;
+    if (NLM_REF == 0) {
+        float d0 = u1p[0].v[gidx] - u1q[0].v[qidx] * w;
+        val = 3.0 * d0 * d0;
+    } else if (NLM_REF == 1) {
+        float d0 = u1p[0].v[gidx] - u1q[0].v[qidx] * w;
+        float d1 = u1p[1].v[gidx] - u1q[1].v[qidx] * w;
+        val = 1.5 * (d0 * d0 + d1 * d1);
+    } else if (NLM_REF == 2) {
+        float d0 = u1p[0].v[gidx] - u1q[0].v[qidx] * w;
+        float d1 = u1p[1].v[gidx] - u1q[1].v[qidx] * w;
+        float d2 = u1p[2].v[gidx] - u1q[2].v[qidx] * w;
+        val = d0 * d0 + d1 * d1 + d2 * d2;
+    } else {
+        float r    = u1p[0].v[gidx],  r_pq = u1q[0].v[qidx] * w;
+        float g    = u1p[1].v[gidx],  g_pq = u1q[1].v[qidx] * w;
+        float b    = u1p[2].v[gidx],  b_pq = u1q[2].v[qidx] * w;
+        float mRed = (r + r_pq) / 6.0;
+        float dr   = r - r_pq, dg = g - g_pq, db = b - b_pq;
+        val = (2.0 / 3.0 + mRed) * dr * dr
+            + (4.0 / 3.0)        * dg * dg
+            + (1.0 - mRed)       * db * db;
+    }
+
+    u4.v[gidx] = val;
+}

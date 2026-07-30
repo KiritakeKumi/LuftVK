@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer UZBuf  { float v[]; } uz[3];
+layout(std430, set = 0, binding = 1) writeonly buffer OutBuf { uint  v[]; } outb[3];
+
+void main()
+{
+    int wx = int(gl_GlobalInvocationID.x);
+    int y  = int(gl_GlobalInvocationID.y);
+    if (wx >= ROW_WORDS || y >= VI_DIM_Y)
+        return;
+
+    int perWord = (SMP_FLOAT != 0) ? 1 : ((SMP_BITS <= 8) ? 4 : 2);
+    int shift   = 32 / perWord;
+    uint mask   = (SMP_BITS <= 8) ? 0xFFu : 0xFFFFu;
+
+    int rowBase = y * ROW_WORDS;
+
+    for (int c = 0; c < NLM_CHANNELS; ++c) {
+        uint word = 0u;
+        for (int i = 0; i < perWord; ++i) {
+            int   x = wx * perWord + i;
+            float v = (x < VI_DIM_X) ? uz[c].v[y * VI_DIM_X + x] : 0.0;
+            if (SMP_FLOAT != 0) {
+                word = floatBitsToUint(v);
+            } else {
+                uint q = uint(clamp(roundEven(v * SMP_MAXVAL), 0.0, SMP_MAXVAL));
+                word |= (q & mask) << uint(i * shift);
+            }
+        }
+        outb[c].v[rowBase + wx] = word;
+    }
+}

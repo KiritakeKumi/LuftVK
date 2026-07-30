@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer RawBuf { uint  v[]; } raw[3];
+layout(std430, set = 0, binding = 1) writeonly buffer U1Buf  { float v[]; } u1[3];
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= VI_DIM_X || y >= VI_DIM_Y)
+        return;
+
+    int gidx    = y * VI_DIM_X + x;
+    int rowBase = y * ROW_WORDS;
+
+    for (int c = 0; c < NLM_CHANNELS; ++c) {
+        float val;
+        if (SMP_FLOAT != 0) {
+            val = uintBitsToFloat(raw[c].v[rowBase + x]);
+        } else if (SMP_BITS <= 8) {
+            uint w = raw[c].v[rowBase + (x >> 2)];
+            val = float((w >> (8u * uint(x & 3))) & 0xFFu) / SMP_MAXVAL;
+        } else {
+            uint w = raw[c].v[rowBase + (x >> 1)];
+            val = float((w >> (16u * uint(x & 1))) & 0xFFFFu) / SMP_MAXVAL;
+        }
+        u1[c].v[gidx] = val;
+    }
+}

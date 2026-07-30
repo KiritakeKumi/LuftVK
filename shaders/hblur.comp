@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer U4In  { float v[]; } u4in;
+layout(std430, set = 0, binding = 1) writeonly buffer U4Out { float v[]; } u4out;
+
+shared float s_buf[LOCAL_Y * (BLOCK_RESULT + 2u) * LOCAL_X];
+
+float fetch(int x, int y)
+{
+    if (x < 0 || x >= VI_DIM_X || y < 0 || y >= VI_DIM_Y)
+        return 0.0;
+    return u4in.v[y * VI_DIM_X + x];
+}
+
+void main()
+{
+    int BX = int(LOCAL_X);
+    int R  = int(BLOCK_RESULT);
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+
+    int x   = (int(gl_WorkGroupID.x) * R - 1) * BX + lx;
+    int y   = int(gl_GlobalInvocationID.y);
+    int row = ly * (R + 2) * BX;
+
+    for (int i = 1; i < 1 + R; ++i)
+        s_buf[row + lx + i * BX] = fetch(x + i * BX, y);
+
+    s_buf[row + lx]                     = fetch(x, y);
+    s_buf[row + lx + (1 + R) * BX]      = fetch(x + (1 + R) * BX, y);
+
+    memoryBarrierShared();
+    barrier();
+
+    for (int i = 1; i < 1 + R; ++i) {
+        if ((x + i * BX) >= VI_DIM_X || y >= VI_DIM_Y)
+            return;
+        float sum = 0.0;
+        for (int j = -NLM_S; j <= NLM_S; ++j)
+            sum += s_buf[row + lx + i * BX + j];
+        u4out.v[y * VI_DIM_X + x + i * BX] = sum;
+    }
+}

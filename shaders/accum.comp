@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer U1PQ { float v[]; } u1pq[3];
+layout(std430, set = 0, binding = 1) readonly buffer U1MQ { float v[]; } u1mq[3];
+layout(std430, set = 0, binding = 2) readonly buffer U4P  { float v[]; } u4p;
+layout(std430, set = 0, binding = 3) readonly buffer U4M  { float v[]; } u4m;
+layout(std430, set = 0, binding = 4)          buffer U2   { float v[]; } u2[3];
+layout(std430, set = 0, binding = 5)          buffer U2W  { float v[]; } u2w;
+layout(std430, set = 0, binding = 6)          buffer U5   { float v[]; } u5;
+
+layout(push_constant) uniform Push {
+    int qx;
+    int qy;
+} pc;
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= VI_DIM_X || y >= VI_DIM_Y)
+        return;
+
+    int gidx = y * VI_DIM_X + x;
+
+    int  px = x + pc.qx, py = y + pc.qy;
+    int  mx = x - pc.qx, my = y - pc.qy;
+    bool pIn = (px >= 0 && px < VI_DIM_X && py >= 0 && py < VI_DIM_Y);
+    bool mIn = (mx >= 0 && mx < VI_DIM_X && my >= 0 && my < VI_DIM_Y);
+    int  pIdx = pIn ? (py * VI_DIM_X + px) : 0;
+    int  mIdx = mIn ? (my * VI_DIM_X + mx) : 0;
+    float pW = pIn ? 1.0 : 0.0;
+    float mW = mIn ? 1.0 : 0.0;
+
+    float u4    = u4p.v[gidx];
+    float u4_mq = u4m.v[mIdx] * mW;
+
+    u5.v[gidx] = max(u4, max(u4_mq, u5.v[gidx]));
+
+    for (int c = 0; c < NLM_CHANNELS; ++c) {
+        float u1_pq = u1pq[c].v[pIdx] * pW;
+        float u1_mq = u1mq[c].v[mIdx] * mW;
+        u2[c].v[gidx] += (u4 * u1_pq) + (u4_mq * u1_mq);
+    }
+    u2w.v[gidx] += u4 + u4_mq;
+}

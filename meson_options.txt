@@ -1,0 +1,4 @@
+option('vs3_include', type : 'string', value : '',
+       description : 'directory containing VapourSynth.h (API3)')
+option('vs4_include', type : 'string', value : '',
+       description : 'directory containing VapourSynth4.h (API4)')
