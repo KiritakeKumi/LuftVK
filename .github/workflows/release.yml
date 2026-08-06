@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # VapourSynth ships the API3 and API4 headers side by side in include/, so one
+  # checkout covers both -Dvs3_include and -Dvs4_include.
+  VAPOURSYNTH_TAG: R78
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    # The arm64 runner emulates the x86_64 MSYS2 base layer, so it is slow.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            msystem: MINGW64
+          - arch: arm64
+            runner: windows-11-arm
+            msystem: CLANGARM64
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Keep LF line endings
+        shell: pwsh
+        run: git config --global core.autocrlf input
+
+      - uses: actions/checkout@v4
+
+      - name: Fetch VapourSynth headers
+        uses: actions/checkout@v4
+        with:
+          repository: vapoursynth/vapoursynth
+          ref: ${{ env.VAPOURSYNTH_TAG }}
+          path: vapoursynth
+          sparse-checkout: include
+          sparse-checkout-cone-mode: true
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          release: true
+          # Package caching hangs on clangarm64 (msys2/setup-msys2#358).
+          cache: false
+          pacboy: >-
+            cc:p
+            meson:p
+            ninja:p
+            pkgconf:p
+            python:p
+            shaderc:p
+            vulkan-devel:p
+            vulkan-memory-allocator:p
+
+      - name: Configure
+        run: |
+          # meson is a native Windows program here and cannot read /d/a/... paths.
+          vs_inc="$(cygpath -m "$PWD/vapoursynth/include")"
+          meson setup build . --buildtype=release \
+            -Dvs3_include="$vs_inc" \
+            -Dvs4_include="$vs_inc"
+
+      - name: Build
+        run: ninja -C build
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: luftvk-windows-${{ matrix.arch }}
+          path: build/LuftVK.dll
+          if-no-files-found: error
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch VapourSynth headers
+        uses: actions/checkout@v4
+        with:
+          repository: vapoursynth/vapoursynth
+          ref: ${{ env.VAPOURSYNTH_TAG }}
+          path: vapoursynth
+          sparse-checkout: include
+          sparse-checkout-cone-mode: true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config python3 \
+            libvulkan-dev libvulkan-memory-allocator-dev glslc
+
+      - name: Configure
+        run: |
+          meson setup build . --buildtype=release \
+            -Dvs3_include="$PWD/vapoursynth/include" \
+            -Dvs4_include="$PWD/vapoursynth/include"
+
+      - name: Build
+        run: ninja -C build
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: luftvk-linux-${{ matrix.arch }}
+          path: build/LuftVK.so
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [windows, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble archives
+        run: |
+          set -eu
+          mkdir -p dist pkg
+          for arch in x64 arm64; do
+            d="pkg/LuftVK-windows-$arch"
+            mkdir -p "$d"
+            cp "artifacts/luftvk-windows-$arch/LuftVK.dll" LICENSE README.md "$d/"
+            (cd pkg && zip -qr "../dist/LuftVK-${GITHUB_REF_NAME}-windows-$arch.zip" \
+              "LuftVK-windows-$arch")
+          done
+          for arch in x64 arm64; do
+            d="pkg/LuftVK-linux-$arch"
+            mkdir -p "$d"
+            cp "artifacts/luftvk-linux-$arch/LuftVK.so" LICENSE README.md "$d/"
+            tar -C pkg -cJf "dist/LuftVK-${GITHUB_REF_NAME}-linux-$arch.tar.xz" \
+              "LuftVK-linux-$arch"
+          done
+          ls -l dist
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "LuftVK $GITHUB_REF_NAME" \
+            --generate-notes \
+            dist/*

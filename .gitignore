@@ -1,0 +1,13 @@
+# Meson build directories
+/build*/
+/subprojects/packagecache/
+
+# VapourSynth headers fetched into the source tree (see README)
+/vapoursynth/
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store
