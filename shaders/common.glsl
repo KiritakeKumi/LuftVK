@@ -17,4 +17,6 @@ layout(constant_id = 12) const int   SMP_BITS      = 8;
 layout(constant_id = 13) const int   SMP_FLOAT     = 0;
 layout(constant_id = 14) const float SMP_MAXVAL    = 255.0;
 
+#define SMP_PER_WORD ((SMP_FLOAT == 1) ? 1 : ((SMP_FLOAT == 2) ? 2 : ((SMP_BITS <= 8) ? 4 : 2)))
+
 #endif

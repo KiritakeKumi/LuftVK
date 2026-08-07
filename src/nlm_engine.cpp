@@ -296,7 +296,7 @@ bool NlmEngine::createPrograms(std::string &err)
     base.blockResult = blurR_;
     base.rowWords    = rowWords_;
     base.bits        = p_.bitsPerSample;
-    base.isFloat     = (p_.sampleType == SampleType::Float) ? 1 : 0;
+    base.isFloat     = p_.sampleFormatCode();
     base.maxVal      = p_.maxSampleValue();
 
     SpecData blur = base;

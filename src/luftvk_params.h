@@ -89,10 +89,22 @@ struct Params {
         return static_cast<float>((1u << bitsPerSample) - 1u);
     }
 
+    bool isHalfFloat() const
+    {
+        return sampleType == SampleType::Float && bitsPerSample == 16;
+    }
+
+    int sampleFormatCode() const
+    {
+        if (sampleType != SampleType::Float)
+            return 0;
+        return bitsPerSample == 16 ? 2 : 1;
+    }
+
     int bytesPerSample() const
     {
         if (sampleType == SampleType::Float)
-            return 4;
+            return bitsPerSample == 16 ? 2 : 4;
         return bitsPerSample <= 8 ? 1 : 2;
     }
 

@@ -19,8 +19,12 @@ void main()
 
     for (int c = 0; c < NLM_CHANNELS; ++c) {
         float val;
-        if (SMP_FLOAT != 0) {
+        if (SMP_FLOAT == 1) {
             val = uintBitsToFloat(raw[c].v[rowBase + x]);
+        } else if (SMP_FLOAT == 2) {
+            uint w  = raw[c].v[rowBase + (x >> 1)];
+            vec2 hv = unpackHalf2x16(w);
+            val = ((x & 1) == 0) ? hv.x : hv.y;
         } else if (SMP_BITS <= 8) {
             uint w = raw[c].v[rowBase + (x >> 2)];
             val = float((w >> (8u * uint(x & 3))) & 0xFFu) / SMP_MAXVAL;

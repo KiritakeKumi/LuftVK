@@ -7,6 +7,38 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 layout(std430, set = 0, binding = 0) readonly  buffer UZBuf  { float v[]; } uz[3];
 layout(std430, set = 0, binding = 1) writeonly buffer OutBuf { uint  v[]; } outb[3];
 
+uint packHalfRTE(float v)
+{
+    uint x    = floatBitsToUint(v);
+    uint sign = (x >> 16) & 0x8000u;
+    uint E    = (x >> 23) & 0xFFu;
+    uint man  = x & 0x7FFFFFu;
+
+    if (E == 0xFFu)
+        return sign | 0x7C00u | (man != 0u ? 0x200u : 0u);
+
+    int exp = int(E) - 112;
+    if (exp >= 0x1F)
+        return sign | 0x7C00u;
+
+    if (exp <= 0) {
+        if (exp < -10)
+            return sign;
+        man |= 0x800000u;
+        uint shift = uint(14 - exp);
+        uint h     = man >> shift;
+        uint rem   = man & ((1u << shift) - 1u);
+        uint mid   = 1u << (shift - 1u);
+        if (rem > mid || (rem == mid && (h & 1u) != 0u)) ++h;
+        return sign | h;
+    }
+
+    uint h   = (uint(exp) << 10) | (man >> 13);
+    uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+    return sign | h;
+}
+
 void main()
 {
     int wx = int(gl_GlobalInvocationID.x);
@@ -14,7 +46,7 @@ void main()
     if (wx >= ROW_WORDS || y >= VI_DIM_Y)
         return;
 
-    int perWord = (SMP_FLOAT != 0) ? 1 : ((SMP_BITS <= 8) ? 4 : 2);
+    int perWord = SMP_PER_WORD;
     int shift   = 32 / perWord;
     uint mask   = (SMP_BITS <= 8) ? 0xFFu : 0xFFFFu;
 
@@ -25,8 +57,10 @@ void main()
         for (int i = 0; i < perWord; ++i) {
             int   x = wx * perWord + i;
             float v = (x < VI_DIM_X) ? uz[c].v[y * VI_DIM_X + x] : 0.0;
-            if (SMP_FLOAT != 0) {
+            if (SMP_FLOAT == 1) {
                 word = floatBitsToUint(v);
+            } else if (SMP_FLOAT == 2) {
+                word |= packHalfRTE(v) << uint(i * 16);
             } else {
                 uint q = uint(clamp(roundEven(v * SMP_MAXVAL), 0.0, SMP_MAXVAL));
                 word |= (q & mask) << uint(i * shift);

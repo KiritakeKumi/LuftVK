@@ -34,9 +34,8 @@ bool Params::validate(std::string &err) const
             err = "P8 to P16, Half and Single are supported!";
             return false;
         }
-    } else if (bitsPerSample != 32) {
-
-        err = "half-float (16 bit float) clips are not supported yet, use 32 bit float!";
+    } else if (bitsPerSample != 16 && bitsPerSample != 32) {
+        err = "P8 to P16, Half and Single are supported!";
         return false;
     }
     return true;

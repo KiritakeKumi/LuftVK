@@ -109,6 +109,8 @@ Measured end-to-end through `vspipe` on deterministic input. Common workload unl
 |-----|-------:|---------:|------------|
 | NVIDIA RTX 4060 | 20.69 fps | 48.3 | 29.58 fps |
 | Qualcomm Adreno X1-85 (Snapdragon X Elite) | 4.64 fps | ~215 | does not run |
+| PowerVR B-Series BXT-32-1024 MC1 | 1.96 fps | ~510 | not tested |
+
 
 ## Tips
 
