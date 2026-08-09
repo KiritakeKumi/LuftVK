@@ -4,8 +4,8 @@
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly  buffer RawBuf { uint  v[]; } raw[3];
-layout(std430, set = 0, binding = 1) writeonly buffer U1Buf  { float v[]; } u1[3];
+layout(std430, set = 0, binding = 0) readonly  buffer RawBuf { uint v[]; } raw[3];
+layout(std430, set = 0, binding = 1) writeonly buffer U1Buf  { uint v[]; } u1[3];
 
 void main()
 {
@@ -17,21 +17,27 @@ void main()
     int gidx    = y * VI_DIM_X + x;
     int rowBase = y * ROW_WORDS;
 
-    for (int c = 0; c < NLM_CHANNELS; ++c) {
-        float val;
-        if (SMP_FLOAT == 1) {
-            val = uintBitsToFloat(raw[c].v[rowBase + x]);
-        } else if (SMP_FLOAT == 2) {
-            uint w  = raw[c].v[rowBase + (x >> 1)];
-            vec2 hv = unpackHalf2x16(w);
-            val = ((x & 1) == 0) ? hv.x : hv.y;
-        } else if (SMP_BITS <= 8) {
-            uint w = raw[c].v[rowBase + (x >> 2)];
-            val = float((w >> (8u * uint(x & 3))) & 0xFFu) / SMP_MAXVAL;
-        } else {
-            uint w = raw[c].v[rowBase + (x >> 1)];
-            val = float((w >> (16u * uint(x & 1))) & 0xFFFFu) / SMP_MAXVAL;
+    if (SMP_FLOAT == 1) {
+        for (int c = 0; c < NLM_CHANNELS; ++c)
+            u1[c].v[gidx] = raw[c].v[rowBase + x];
+    } else if (U1_WIDE != 0) {
+        for (int s = 0; s < (NLM_CHANNELS + 1) / 2; ++s) {
+            uint w = 0u;
+            for (int h = 0; h < 2; ++h) {
+                int c = 2 * s + h;
+                if (c >= NLM_CHANNELS)
+                    break;
+                uint smp = (raw[c].v[rowBase + (x >> 1)] >> (16u * uint(x & 1))) & 0xFFFFu;
+                w |= smp << (16u * uint(h));
+            }
+            u1[s].v[gidx] = w;
         }
-        u1[c].v[gidx] = val;
+    } else {
+        uint w = 0u;
+        for (int c = 0; c < NLM_CHANNELS; ++c) {
+            uint smp = (raw[c].v[rowBase + (x >> 2)] >> (8u * uint(x & 3))) & 0xFFu;
+            w |= smp << (8u * uint(c));
+        }
+        u1[0].v[gidx] = w;
     }
 }

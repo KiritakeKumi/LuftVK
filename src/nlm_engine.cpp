@@ -139,6 +139,16 @@ bool NlmEngine::init(std::string &err)
     slices_   = p_.numSlices();
     profileEnabled_ = wantProfiling();
 
+    {
+        const int fmt = p_.sampleFormatCode();
+        if (fmt == 1)
+            u1Slots_ = channels_;
+        else if (fmt == 2 || p_.bitsPerSample > 8)
+            u1Slots_ = (channels_ + 1) / 2;
+        else
+            u1Slots_ = 1;
+    }
+
     ctx_ = VkContext::create(p_.deviceId, p_.deviceType, err);
     if (!ctx_)
         return false;
@@ -211,13 +221,11 @@ bool NlmEngine::chooseBlocks(std::string &err)
     while (dstX_ * dstY_ > maxInv && dstX_ > 1) dstX_ /= 2;
 
     if (p_.oclX > 0 && p_.oclY > 0 && p_.oclR > 0) {
-
         blurX_ = (uint32_t)p_.oclX;
         blurY_ = (uint32_t)p_.oclY;
         blurR_ = (uint32_t)p_.oclR;
     } else {
         blurX_ = 32; blurY_ = 8; blurR_ = 3;
-
         while (blurX_ <= sU) blurX_ *= 2;
         while (blurY_ <= sU) blurY_ *= 2;
         while (blurX_ > maxX && blurX_ / 2 > sU) blurX_ /= 2;
@@ -259,10 +267,13 @@ bool NlmEngine::createBuffers(std::string &err)
     const VkDeviceSize u1Size  = slicePitch_ * (VkDeviceSize)slices_;
     const VkDeviceSize rawSize = rawSlicePitch_ * (VkDeviceSize)slices_;
 
-    for (int c = 0; c < channels_; ++c) {
+    for (int c = 0; c < u1Slots_; ++c) {
         if (!createBuffer(*ctx_, u1Size, BufferKind::DeviceOnly, false, u1s_[c], err)) return false;
         if (p_.hasRef && !createBuffer(*ctx_, u1Size, BufferKind::DeviceOnly, false, u1r_[c], err))
             return false;
+    }
+
+    for (int c = 0; c < channels_; ++c) {
         if (!createBuffer(*ctx_, planeBytes_, BufferKind::DeviceOnly, true,  u2_[c], err)) return false;
         if (!createBuffer(*ctx_, planeBytes_, BufferKind::DeviceOnly, false, uz_[c], err)) return false;
         if (!createBuffer(*ctx_, rawSize, BufferKind::HostWrite, false, raw_[c], err)) return false;
@@ -381,6 +392,14 @@ bool NlmEngine::createDescriptors(std::string &err)
         }
         return v;
     };
+    auto u1Ranges = [&](Buffer *bufs, VkDeviceSize offset, VkDeviceSize range) {
+        std::vector<BufRange> v(3);
+        for (int c = 0; c < 3; ++c) {
+            const Buffer &b = bufs[c < u1Slots_ ? c : 0];
+            v[c] = { b.buffer, offset, range };
+        }
+        return v;
+    };
     auto one = [](const Buffer &b, VkDeviceSize offset, VkDeviceSize range) {
         return std::vector<BufRange>{ { b.buffer, offset, range } };
     };
@@ -394,13 +413,13 @@ bool NlmEngine::createDescriptors(std::string &err)
         writeDescriptor(*ctx_, dsPack_[t], 0,
                         chanRanges(raw_, rawSlicePitch_ * t, rawPlaneBytes_));
         writeDescriptor(*ctx_, dsPack_[t], 1,
-                        chanRanges(u1s_, slicePitch_ * t, planeBytes_));
+                        u1Ranges(u1s_, slicePitch_ * t, planeBytes_));
         if (p_.hasRef) {
             if (!alloc(progPack_.setLayout, dsPackRef_[t])) return false;
             writeDescriptor(*ctx_, dsPackRef_[t], 0,
                             chanRanges(rawRef_, rawSlicePitch_ * t, rawPlaneBytes_));
             writeDescriptor(*ctx_, dsPackRef_[t], 1,
-                            chanRanges(u1r_, slicePitch_ * t, planeBytes_));
+                            u1Ranges(u1r_, slicePitch_ * t, planeBytes_));
         }
     }
 
@@ -409,14 +428,14 @@ bool NlmEngine::createDescriptors(std::string &err)
     for (int k = -d; k <= 0; ++k) {
         const int kk = k + d;
         if (!alloc(progDist_.setLayout, dsDistA_[kk])) return false;
-        writeDescriptor(*ctx_, dsDistA_[kk], 0, chanRanges(u1ref, slicePitch_ * d, planeBytes_));
-        writeDescriptor(*ctx_, dsDistA_[kk], 1, chanRanges(u1ref, slicePitch_ * (d + k), planeBytes_));
+        writeDescriptor(*ctx_, dsDistA_[kk], 0, u1Ranges(u1ref, slicePitch_ * d, planeBytes_));
+        writeDescriptor(*ctx_, dsDistA_[kk], 1, u1Ranges(u1ref, slicePitch_ * (d + k), planeBytes_));
         writeDescriptor(*ctx_, dsDistA_[kk], 2, one(u4a_, slicePitch_ * d, planeBytes_));
 
         if (k != 0) {
             if (!alloc(progDist_.setLayout, dsDistB_[kk])) return false;
-            writeDescriptor(*ctx_, dsDistB_[kk], 0, chanRanges(u1ref, slicePitch_ * (d - k), planeBytes_));
-            writeDescriptor(*ctx_, dsDistB_[kk], 1, chanRanges(u1ref, slicePitch_ * d, planeBytes_));
+            writeDescriptor(*ctx_, dsDistB_[kk], 0, u1Ranges(u1ref, slicePitch_ * (d - k), planeBytes_));
+            writeDescriptor(*ctx_, dsDistB_[kk], 1, u1Ranges(u1ref, slicePitch_ * d, planeBytes_));
             writeDescriptor(*ctx_, dsDistB_[kk], 2, one(u4a_, slicePitch_ * (d - k), planeBytes_));
         }
     }
@@ -438,8 +457,8 @@ bool NlmEngine::createDescriptors(std::string &err)
     for (int k = -d; k <= 0; ++k) {
         const int kk = k + d;
         if (!alloc(progAccum_.setLayout, dsAccum_[kk])) return false;
-        writeDescriptor(*ctx_, dsAccum_[kk], 0, chanRanges(u1s_, slicePitch_ * (d + k), planeBytes_));
-        writeDescriptor(*ctx_, dsAccum_[kk], 1, chanRanges(u1s_, slicePitch_ * (d - k), planeBytes_));
+        writeDescriptor(*ctx_, dsAccum_[kk], 0, u1Ranges(u1s_, slicePitch_ * (d + k), planeBytes_));
+        writeDescriptor(*ctx_, dsAccum_[kk], 1, u1Ranges(u1s_, slicePitch_ * (d - k), planeBytes_));
         writeDescriptor(*ctx_, dsAccum_[kk], 2, one(u4a_, slicePitch_ * d, planeBytes_));
         writeDescriptor(*ctx_, dsAccum_[kk], 3, one(u4a_, slicePitch_ * (d - k), planeBytes_));
         writeDescriptor(*ctx_, dsAccum_[kk], 4, chanRanges(u2_, 0, planeBytes_));
@@ -448,7 +467,7 @@ bool NlmEngine::createDescriptors(std::string &err)
     }
 
     if (!alloc(progFinish_.setLayout, dsFinish_)) return false;
-    writeDescriptor(*ctx_, dsFinish_, 0, chanRanges(u1s_, slicePitch_ * d, planeBytes_));
+    writeDescriptor(*ctx_, dsFinish_, 0, u1Ranges(u1s_, slicePitch_ * d, planeBytes_));
     writeDescriptor(*ctx_, dsFinish_, 1, chanRanges(u2_, 0, planeBytes_));
     writeDescriptor(*ctx_, dsFinish_, 2, one(u2w_, 0, planeBytes_));
     writeDescriptor(*ctx_, dsFinish_, 3, one(u5_,  0, planeBytes_));
@@ -518,7 +537,6 @@ bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
     auto &vk = ctx_->vk;
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-
     if (vk.vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
         err = "vkBeginCommandBuffer failed";
         return false;
@@ -586,7 +604,6 @@ bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
         if (p_.hasRef)
             dispatch(progPack_, dsPackRef_[t], gDstX, gDstY, nullptr, false);
     }
-
     computeBarrier(*ctx_, cmd);
     if (withTimestamps)
         vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profileQueries_, 2);
@@ -600,7 +617,6 @@ bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
         const int kk = k + d;
         for (int j = -a; j <= a; ++j) {
             for (int i = -a; i <= a; ++i) {
-
                 if (k * spt_area + j * spt_side + i >= 0)
                     continue;
                 const PushQ q{ i, j };
@@ -629,7 +645,6 @@ bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
     dispatch(progFinish_, dsFinish_, gDstX, gDstY, nullptr);
     if (withTimestamps)
         vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profileQueries_, 3);
-
     dispatch(progUnpack_, dsUnpack_, gUnpX, gDstY, nullptr, false);
     if (withTimestamps)
         vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profileQueries_, 4);
@@ -652,7 +667,6 @@ bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
 bool NlmEngine::process(const FrameView *window, const FrameView *refWindow,
                         const FrameOut &dst, std::string &err, ProfileReport *profile)
 {
-
     std::lock_guard<std::mutex> lock(mutex_);
     auto &vk = ctx_->vk;
     const bool profiling = profileEnabled_ && profile;

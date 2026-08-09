@@ -19,4 +19,26 @@ layout(constant_id = 14) const float SMP_MAXVAL    = 255.0;
 
 #define SMP_PER_WORD ((SMP_FLOAT == 1) ? 1 : ((SMP_FLOAT == 2) ? 2 : ((SMP_BITS <= 8) ? 4 : 2)))
 
+#define U1_WIDE ((SMP_FLOAT == 2 || SMP_BITS > 8) ? 1 : 0)
+
+#define U1_SLOT(C) ((SMP_FLOAT == 1) ? (C) : ((U1_WIDE != 0) ? ((C) >> 1) : 0))
+
+float u1Decode(uint w, int c)
+{
+    precise float val;
+    if (SMP_FLOAT == 1) {
+        val = uintBitsToFloat(w);
+    } else if (SMP_FLOAT == 2) {
+        vec2 hv = unpackHalf2x16(w);
+        val = ((c & 1) == 0) ? hv.x : hv.y;
+    } else if (U1_WIDE != 0) {
+        val = float((w >> (16u * uint(c & 1))) & 0xFFFFu) * (1.0 / SMP_MAXVAL);
+    } else {
+        val = float((w >> (8u * uint(c))) & 0xFFu) * (1.0 / SMP_MAXVAL);
+    }
+    return val;
+}
+
+#define U1_GET(BUF, IDX, C) u1Decode(BUF[U1_SLOT(C)].v[IDX], (C))
+
 #endif

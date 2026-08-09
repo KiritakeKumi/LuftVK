@@ -103,13 +103,13 @@ core.luftvk.LuftVK(src16, d=1, a=1, s=1, channels="UV", h=0.4, device_type="GPU"
 
 ## Performance
 
-Measured end-to-end through `vspipe` on deterministic input. Common workload unless noted: **1920×1080 YUV444P8, `d=1, a=2, s=4, h=25`, `channels="YUV"`**.
+Measured end-to-end through `vspipe` (VapourSynth R78) on deterministic input, release builds, 120 frames, median of three runs. Common workload unless noted: **1920×1080 YUV444P8, `d=1, a=2, s=4, h=25`, `channels="YUV"`**.
 
 | GPU | LuftVK | ms/frame | KNLMeansCL |
 |-----|-------:|---------:|------------|
-| NVIDIA RTX 4060 | 20.69 fps | 48.3 | 29.58 fps |
-| Qualcomm Adreno X1-85 (Snapdragon X Elite) | 4.64 fps | ~215 | does not run |
-| PowerVR B-Series BXT-32-1024 MC1 | 1.96 fps | ~510 | not tested |
+| NVIDIA RTX 4060 | 31.09 fps | 32.2 | 32.63 fps |
+| Qualcomm Adreno X1-85 (Snapdragon X Elite) | 5.71 fps | ~175 | does not run |
+| PowerVR B-Series BXT-32-1024 MC1 | 2.17 fps | ~461 | not tested |
 
 
 ## Tips

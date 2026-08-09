@@ -4,8 +4,8 @@
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly  buffer U1P { float v[]; } u1p[3];
-layout(std430, set = 0, binding = 1) readonly  buffer U1Q { float v[]; } u1q[3];
+layout(std430, set = 0, binding = 0) readonly  buffer U1P { uint  v[]; } u1p[3];
+layout(std430, set = 0, binding = 1) readonly  buffer U1Q { uint  v[]; } u1q[3];
 layout(std430, set = 0, binding = 2) writeonly buffer U4  { float v[]; } u4;
 
 layout(push_constant) uniform Push {
@@ -30,21 +30,21 @@ void main()
 
     float val;
     if (NLM_REF == 0) {
-        float d0 = u1p[0].v[gidx] - u1q[0].v[qidx] * w;
+        float d0 = U1_GET(u1p, gidx, 0) - U1_GET(u1q, qidx, 0) * w;
         val = 3.0 * d0 * d0;
     } else if (NLM_REF == 1) {
-        float d0 = u1p[0].v[gidx] - u1q[0].v[qidx] * w;
-        float d1 = u1p[1].v[gidx] - u1q[1].v[qidx] * w;
+        float d0 = U1_GET(u1p, gidx, 0) - U1_GET(u1q, qidx, 0) * w;
+        float d1 = U1_GET(u1p, gidx, 1) - U1_GET(u1q, qidx, 1) * w;
         val = 1.5 * (d0 * d0 + d1 * d1);
     } else if (NLM_REF == 2) {
-        float d0 = u1p[0].v[gidx] - u1q[0].v[qidx] * w;
-        float d1 = u1p[1].v[gidx] - u1q[1].v[qidx] * w;
-        float d2 = u1p[2].v[gidx] - u1q[2].v[qidx] * w;
+        float d0 = U1_GET(u1p, gidx, 0) - U1_GET(u1q, qidx, 0) * w;
+        float d1 = U1_GET(u1p, gidx, 1) - U1_GET(u1q, qidx, 1) * w;
+        float d2 = U1_GET(u1p, gidx, 2) - U1_GET(u1q, qidx, 2) * w;
         val = d0 * d0 + d1 * d1 + d2 * d2;
     } else {
-        float r    = u1p[0].v[gidx],  r_pq = u1q[0].v[qidx] * w;
-        float g    = u1p[1].v[gidx],  g_pq = u1q[1].v[qidx] * w;
-        float b    = u1p[2].v[gidx],  b_pq = u1q[2].v[qidx] * w;
+        float r    = U1_GET(u1p, gidx, 0),  r_pq = U1_GET(u1q, qidx, 0) * w;
+        float g    = U1_GET(u1p, gidx, 1),  g_pq = U1_GET(u1q, qidx, 1) * w;
+        float b    = U1_GET(u1p, gidx, 2),  b_pq = U1_GET(u1q, qidx, 2) * w;
         float mRed = (r + r_pq) / 6.0;
         float dr   = r - r_pq, dg = g - g_pq, db = b - b_pq;
         val = (2.0 / 3.0 + mRed) * dr * dr

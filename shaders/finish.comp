@@ -4,7 +4,7 @@
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly  buffer U1C { float v[]; } u1c[3];
+layout(std430, set = 0, binding = 0) readonly  buffer U1C { uint  v[]; } u1c[3];
 layout(std430, set = 0, binding = 1) readonly  buffer U2  { float v[]; } u2[3];
 layout(std430, set = 0, binding = 2) readonly  buffer U2W { float v[]; } u2w;
 layout(std430, set = 0, binding = 3) readonly  buffer U5  { float v[]; } u5;
@@ -22,5 +22,5 @@ void main()
     float den  = m + u2w.v[gidx];
 
     for (int c = 0; c < NLM_CHANNELS; ++c)
-        uz[c].v[gidx] = (u1c[c].v[gidx] * m + u2[c].v[gidx]) / den;
+        uz[c].v[gidx] = (U1_GET(u1c, gidx, c) * m + u2[c].v[gidx]) / den;
 }

@@ -42,6 +42,7 @@ private:
 
     int          channels_     = 1;
     int          slices_       = 1;
+    int          u1Slots_      = 1;
     VkDeviceSize planeBytes_   = 0;
     VkDeviceSize slicePitch_   = 0;
     int          rowWords_     = 0;

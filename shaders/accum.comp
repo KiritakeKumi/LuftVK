@@ -4,8 +4,8 @@
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer U1PQ { float v[]; } u1pq[3];
-layout(std430, set = 0, binding = 1) readonly buffer U1MQ { float v[]; } u1mq[3];
+layout(std430, set = 0, binding = 0) readonly buffer U1PQ { uint  v[]; } u1pq[3];
+layout(std430, set = 0, binding = 1) readonly buffer U1MQ { uint  v[]; } u1mq[3];
 layout(std430, set = 0, binding = 2) readonly buffer U4P  { float v[]; } u4p;
 layout(std430, set = 0, binding = 3) readonly buffer U4M  { float v[]; } u4m;
 layout(std430, set = 0, binding = 4)          buffer U2   { float v[]; } u2[3];
@@ -41,8 +41,8 @@ void main()
     u5.v[gidx] = max(u4, max(u4_mq, u5.v[gidx]));
 
     for (int c = 0; c < NLM_CHANNELS; ++c) {
-        float u1_pq = u1pq[c].v[pIdx] * pW;
-        float u1_mq = u1mq[c].v[mIdx] * mW;
+        float u1_pq = U1_GET(u1pq, pIdx, c) * pW;
+        float u1_mq = U1_GET(u1mq, mIdx, c) * mW;
         u2[c].v[gidx] += (u4 * u1_pq) + (u4_mq * u1_mq);
     }
     u2w.v[gidx] += u4 + u4_mq;
