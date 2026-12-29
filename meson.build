@@ -196,6 +196,12 @@ luftvk = shared_library('LuftVK',
   link_args : static_runtime_args,
   install : false)
 
+if get_option('tools')
+  executable('nlm_bench', 'tools/nlm_bench.cpp',
+    dependencies : [engine_dep],
+    link_args : is_windows ? static_runtime_args : [])
+endif
+
 summary({
   'host system'    : host_system,
   'vulkan headers' : vulkan_full.version(),

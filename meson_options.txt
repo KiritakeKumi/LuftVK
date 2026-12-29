@@ -2,3 +2,5 @@ option('vs3_include', type : 'string', value : '',
        description : 'directory containing VapourSynth.h (API3)')
 option('vs4_include', type : 'string', value : '',
        description : 'directory containing VapourSynth4.h (API4)')
+option('tools', type : 'boolean', value : false,
+       description : 'also build nlm_bench, a benchmark that needs no VapourSynth')
