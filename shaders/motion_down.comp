@@ -11,7 +11,8 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint v[]; } src[3];
 layout(std430, set = 0, binding = 1)          buffer PyrBuf { uint v[]; } pyr;
 
-DEFINE_QUAD(srcQuad, src, SRC_SHIFT, SMP_FLOAT, SMP_MAXVAL)
+DEFINE_NEXT(srcNext, src, SRC_SHIFT, SMP_FLOAT, SMP_MAXVAL)
+DEFINE_QUAD(srcQuad, srcNext, src, SRC_SHIFT)
 
 vec4 halve(vec4 a, vec4 b, vec4 c, vec4 d)
 {

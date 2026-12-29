@@ -16,7 +16,6 @@ layout(constant_id = 26) const int   GUI_FLOAT  = 0;
 layout(constant_id = 27) const float GUI_MAX    = 255.0;
 layout(constant_id = 28) const int   SLOTS      = 1;
 layout(constant_id = 29) const int   SEARCH_A   = 2;
-layout(constant_id = 30) const int   BATCH      = 8;
 layout(constant_id = 31) const int   MATCHES    = 15;
 layout(constant_id = 32) const int   ID_BITS    = 9;
 layout(constant_id = 33) const float W_SUB      = 0.0;
@@ -91,27 +90,43 @@ int guiWord(int slot, int x, int y) { return slot * GUI_SLOT + y * GUI_STRIDE + 
 #define GUI_GET(BUF, C, SLOT, X, Y) \
     decodeAt(BUF[C].v[guiWord((SLOT), (X), (Y))], (X), GUI_FLOAT, GUI_BITS, GUI_MAX)
 
-// Defines vec4 NAME(c, row, x), four neighbouring samples from pixel x of the
-// row that starts at word "row"; much cheaper than decoding them one by one.
-#define DEFINE_QUAD(NAME, BUF, SHIFT, FLT, MAXVAL)                                      \
+uint shiftRight(uint a, uint b, uint o) { return (o == 0u) ? a : ((a >> o) | (b << (32u - o))); }
+
+// Reading runs of neighbouring samples word by word is much cheaper than
+// decoding them one by one. NAME returns the next four samples: i is the word
+// that holds the first one, o its bit offset there, and "carry" word i, which
+// becomes the first word of the four samples after them.
+#define QUAD_WORDS(SHIFT) (4 >> SHIFT)
+#define BIT_OFFSET(X, SHIFT) (uint((X) & ((1 << SHIFT) - 1)) * uint(32 >> SHIFT))
+#define DEFINE_NEXT(NAME, BUF, SHIFT, FLT, MAXVAL)                                      \
+vec4 NAME(int c, int i, uint o, inout uint carry)                                       \
+{                                                                                       \
+    uint a = carry;                                                                     \
+    uint b = BUF[c].v[i + 1];                                                           \
+    if (SHIFT == 2) {                                                                   \
+        carry = b;                                                                      \
+        return unpackUnorm4x8(shiftRight(a, b, o));                                     \
+    }                                                                                   \
+    uint d = BUF[c].v[i + 2];                                                           \
+    if (SHIFT == 1) {                                                                   \
+        carry = d;                                                                      \
+        a = shiftRight(a, b, o);                                                        \
+        b = shiftRight(b, d, o);                                                        \
+        return (FLT == 2) ? vec4(unpackHalf2x16(a), unpackHalf2x16(b))                  \
+                          : vec4(unpackUnorm2x16(a), unpackUnorm2x16(b)) * (65535.0 / MAXVAL); \
+    }                                                                                   \
+    carry = BUF[c].v[i + 4];                                                            \
+    return uintBitsToFloat(uvec4(a, b, d, BUF[c].v[i + 3]));                            \
+}
+
+// The same for a single run: four samples from pixel x of the row that starts
+// at word "row".
+#define DEFINE_QUAD(NAME, NEXT, BUF, SHIFT)                                             \
 vec4 NAME(int c, int row, int x)                                                        \
 {                                                                                       \
     int  i = row + (x >> SHIFT);                                                        \
-    uint a = BUF[c].v[i];                                                               \
-    uint b = BUF[c].v[i + 1];                                                           \
-    if (SHIFT == 2) {                                                                   \
-        uint o = uint(x & 3) * 8u;                                                      \
-        return unpackUnorm4x8((o == 0u) ? a : ((a >> o) | (b << (32u - o))));           \
-    }                                                                                   \
-    uint d = BUF[c].v[i + 2];                                                           \
-    if (SHIFT == 0)                                                                     \
-        return uintBitsToFloat(uvec4(a, b, d, BUF[c].v[i + 3]));                        \
-    if ((x & 1) != 0) {                                                                 \
-        a = (a >> 16) | (b << 16);                                                      \
-        b = (b >> 16) | (d << 16);                                                      \
-    }                                                                                   \
-    return (FLT == 2) ? vec4(unpackHalf2x16(a), unpackHalf2x16(b))                      \
-                      : vec4(unpackUnorm2x16(a), unpackUnorm2x16(b)) * (65535.0 / MAXVAL); \
+    uint carry = BUF[c].v[i];                                                           \
+    return NEXT(c, i, BIT_OFFSET(x, SHIFT), carry);                                     \
 }
 
 int  packVector(ivec2 v) { return (v.x & 0xFFFF) | (v.y << 16); }

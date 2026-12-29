@@ -42,7 +42,7 @@ struct PnlmEngine::Spec {
     int32_t  pad = 0, srcStride = 1, srcSlot = 1;
     int32_t  guiStride = 1, guiSlot = 1, guiBits = 8, guiFloat = 0;
     float    guiMax = 255.0f;
-    int32_t  slots = 1, searchA = 2, batch = 8, matches = kMatches, idBits = 9;
+    int32_t  slots = 1, searchA = 2, matches = kMatches, idBits = 9;
     float    wSub = 0.0f, wInv = 1.0f, vInv = 1.0f;
     int32_t  patchesX = 1, patchesY = 1, blocksX = 1, blocksY = 1, estRows = 1;
     int32_t  motion = 0, pyrW1 = 1, pyrW2 = 1, pyrOff2 = 0, pyrSlot = 1;
@@ -108,7 +108,7 @@ PnlmEngine::~PnlmEngine()
         destroyBuffer(*ctx_, src_[c]);
         destroyBuffer(*ctx_, out_[c]);
     }
-    for (Buffer *b : { &pyr_, &vec_, &est_, &flat_ })
+    for (Buffer *b : { &pyr_, &vec_, &est_ })
         destroyBuffer(*ctx_, *b);
 }
 
@@ -194,9 +194,7 @@ bool PnlmEngine::createBuffers(std::string &err)
     const VkDeviceSize pyrSize  = p_.mc ? ((VkDeviceSize)pyrW1_ * pyrH1_ + (VkDeviceSize)pyrW2_ * pyrH2_) *
                                               4 * (VkDeviceSize)slots_ : 4;
     const VkDeviceSize vecSize  = p_.mc ? (VkDeviceSize)blocksX_ * blocksY_ * 4 * slots_ : 4;
-    const VkDeviceSize patches  = (VkDeviceSize)estRows_ * patchesX_;
-    const VkDeviceSize estSize  = patches * 18 * 4 * channels_;
-    const VkDeviceSize flatSize = patches * 4 * 4;
+    const VkDeviceSize estSize  = (VkDeviceSize)estRows_ * patchesX_ * 18 * 4 * channels_;
 
     const VkDeviceSize largest = std::max({ rawSize, srcSize, pyrSize, estSize });
     if (largest > limit) {
@@ -214,8 +212,7 @@ bool PnlmEngine::createBuffers(std::string &err)
     }
     return createBuffer(*ctx_, pyrSize, BufferKind::DeviceOnly, false, pyr_, err) &&
            createBuffer(*ctx_, vecSize, BufferKind::DeviceOnly, false, vec_, err) &&
-           createBuffer(*ctx_, estSize, BufferKind::DeviceOnly, false, est_, err) &&
-           createBuffer(*ctx_, flatSize, BufferKind::DeviceOnly, false, flat_, err);
+           createBuffer(*ctx_, estSize, BufferKind::DeviceOnly, false, est_, err);
 }
 
 bool PnlmEngine::createPrograms(std::string &err)
@@ -229,8 +226,8 @@ bool PnlmEngine::createPrograms(std::string &err)
         LUFTVK_SPEC(20, pad),        LUFTVK_SPEC(21, srcStride), LUFTVK_SPEC(22, srcSlot),
         LUFTVK_SPEC(23, guiStride),  LUFTVK_SPEC(24, guiSlot),   LUFTVK_SPEC(25, guiBits),
         LUFTVK_SPEC(26, guiFloat),   LUFTVK_SPEC(27, guiMax),    LUFTVK_SPEC(28, slots),
-        LUFTVK_SPEC(29, searchA),    LUFTVK_SPEC(30, batch),     LUFTVK_SPEC(31, matches),
-        LUFTVK_SPEC(32, idBits),     LUFTVK_SPEC(33, wSub),      LUFTVK_SPEC(34, wInv),
+        LUFTVK_SPEC(29, searchA),    LUFTVK_SPEC(31, matches),   LUFTVK_SPEC(32, idBits),
+            LUFTVK_SPEC(33, wSub),      LUFTVK_SPEC(34, wInv),
         LUFTVK_SPEC(35, vInv),       LUFTVK_SPEC(36, patchesX),  LUFTVK_SPEC(37, patchesY),
         LUFTVK_SPEC(38, blocksX),    LUFTVK_SPEC(39, blocksY),   LUFTVK_SPEC(40, estRows),
         LUFTVK_SPEC(41, motion),     LUFTVK_SPEC(42, pyrW1),     LUFTVK_SPEC(43, pyrW2),
@@ -303,8 +300,8 @@ bool PnlmEngine::createPrograms(std::string &err)
     Spec group = base;
     group.localX = groupLocal_;
     if (!make(pnlm_load_spv, pnlm_load_spv_size, {3, 3}, base, "pnlm_load.comp", progLoad_) ||
-        !make(pnlm_group_spv, pnlm_group_spv_size, {3, 3, 1, 1, 1}, group, "pnlm_group.comp", progGroup_) ||
-        !make(pnlm_merge_spv, pnlm_merge_spv_size, {3, 1, 1, 3}, base, "pnlm_merge.comp", progMerge_))
+        !make(pnlm_group_spv, pnlm_group_spv_size, {3, 3, 1, 1}, group, "pnlm_group.comp", progGroup_) ||
+        !make(pnlm_merge_spv, pnlm_merge_spv_size, {3, 1, 3}, base, "pnlm_merge.comp", progMerge_))
         return false;
     if (!p_.mc)
         return true;
@@ -332,11 +329,11 @@ bool PnlmEngine::createDescriptors(std::string &err)
     struct Binding { const Buffer *buf; bool perChannel; };
     struct Set { ComputeProgram *prog; VkDescriptorSet *set; std::vector<Binding> bindings; };
     const Binding raw{ raw_, true }, src{ src_, true }, out{ out_, true };
-    const Binding pyr{ &pyr_, false }, vec{ &vec_, false }, est{ &est_, false }, flat{ &flat_, false };
+    const Binding pyr{ &pyr_, false }, vec{ &vec_, false }, est{ &est_, false };
     std::vector<Set> sets = {
         { &progLoad_,  &dsLoad_,  { raw, src } },
-        { &progGroup_, &dsGroup_, { src, src, vec, est, flat } },
-        { &progMerge_, &dsMerge_, { src, est, flat, out } },
+        { &progGroup_, &dsGroup_, { src, src, vec, est } },
+        { &progMerge_, &dsMerge_, { src, est, out } },
     };
     if (p_.mc) {
         sets.push_back({ &progDown_,   &dsDown_,   { src, pyr } });

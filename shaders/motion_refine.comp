@@ -12,7 +12,8 @@ layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint v[]; } src[3]
 layout(std430, set = 0, binding = 1) readonly buffer PyrBuf { uint v[]; } pyr;
 layout(std430, set = 0, binding = 2)          buffer VecBuf { int  v[]; } vec;
 
-DEFINE_QUAD(srcQuad, src, SRC_SHIFT, SMP_FLOAT, SMP_MAXVAL)
+DEFINE_NEXT(srcNext, src, SRC_SHIFT, SMP_FLOAT, SMP_MAXVAL)
+DEFINE_QUAD(srcQuad, srcNext, src, SRC_SHIFT)
 
 const int SIDE  = 2 * RANGE + 1;
 const int AREA  = SIDE * SIDE;

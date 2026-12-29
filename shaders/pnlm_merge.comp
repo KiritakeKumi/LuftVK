@@ -9,8 +9,7 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly  buffer SrcBuf { uint  v[]; } src[3];
 layout(std430, set = 0, binding = 1) readonly  buffer EstBuf { uint  v[]; } est;
-layout(std430, set = 0, binding = 2) readonly  buffer FlatBuf{ float v[]; } flt;
-layout(std430, set = 0, binding = 3) writeonly buffer OutBuf { uint  v[]; } outb[3];
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { uint  v[]; } outb[3];
 
 void main()
 {
@@ -24,26 +23,33 @@ void main()
     int slot = slotOf(pc.tCenter);
     int gy   = y / STEP;
     int fy   = y - gy * STEP;
+    int x0   = wx * per;
+    int gx0  = x0 / STEP;
+    int fx0  = x0 - gx0 * STEP;
     for (int c = 0; c < NLM_CHANNELS; ++c) {
+        // The lines of the upper and the lower patches, and their tents.
+        int  upper = estWord(gy, gx0, c, fy + STEP);
+        int  lower = estWord(gy + 1, gx0, c, fy);
+        vec2 tentY = vec2(3 - fy, fy + 1);
+        int  noisyRow = srcWord(slot, 0, y + PAD);
         uint word = 0u;
         for (int s = 0; s < per; ++s) {
-            int x = wx * per + s;
+            int x = x0 + s;
             if (x >= VI_DIM_X)
                 break;
-            float noisy = SRC_GET(src, c, slot, x + PAD, y + PAD);
-            int   gx  = x / STEP;
-            int   fx  = x - gx * STEP;
-            float sum = 0.0;
-            for (int k = 0; k < 4; ++k) {
-                int   ox = (k & 1), oy = (k >> 1);
-                int   i  = fx + STEP - STEP * ox;
-                int   j  = fy + STEP - STEP * oy;
-                int   p  = ((gy + oy) % EST_ROWS) * PATCHES_X + gx + ox;
-                vec2  h  = unpackHalf2x16(est.v[estWord(gy + oy, gx + ox, c, j) + (i >> 1)]);
-                float f  = flt.v[p * 4];
-                float e  = mix(((i & 1) == 0) ? h.x : h.y, flt.v[p * 4 + 1 + c] - noisy, f);
-                sum += e * float(min(i + 1, PATCH - i) * min(j + 1, PATCH - j));
-            }
+            float noisy = decodeAt(src[c].v[noisyRow + ((x + PAD) >> SRC_SHIFT)], x + PAD,
+                                   SMP_FLOAT, SMP_BITS, SMP_MAXVAL);
+            // Columns 3..5 of the left patches, 0..2 of the right ones.
+            int   next = (fx0 + s >= 2 * STEP) ? 2 : ((fx0 + s >= STEP) ? 1 : 0);
+            int   fx   = fx0 + s - next * STEP;
+            int   left = next * 3 + ((fx + STEP) >> 1), right = next * 3 + 3 + (fx >> 1);
+            vec2  tentX = vec2(3 - fx, fx + 1);
+            vec2  l0 = unpackHalf2x16(est.v[upper + left]), r0 = unpackHalf2x16(est.v[upper + right]);
+            vec2  l1 = unpackHalf2x16(est.v[lower + left]), r1 = unpackHalf2x16(est.v[lower + right]);
+            // Odd columns lie in the upper halves; 3 is odd, so the sides differ.
+            vec2  e0 = ((fx & 1) == 0) ? vec2(l0.y, r0.x) : vec2(l0.x, r0.y);
+            vec2  e1 = ((fx & 1) == 0) ? vec2(l1.y, r1.x) : vec2(l1.x, r1.y);
+            float sum = dot(tentY, vec2(dot(tentX, e0), dot(tentX, e1)));
             // The tents of overlapping patches add up to 4 along either axis.
             float v = noisy + sum * (1.0 / 16.0);
             if (GUI_FLOAT == 1)

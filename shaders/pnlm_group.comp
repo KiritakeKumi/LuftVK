@@ -14,17 +14,18 @@ layout(std430, set = 0, binding = 0) readonly  buffer GuiBuf { uint  v[]; } gui[
 layout(std430, set = 0, binding = 1) readonly  buffer SrcBuf { uint  v[]; } src[3];
 layout(std430, set = 0, binding = 2) readonly  buffer VecBuf { int   v[]; } vec;
 layout(std430, set = 0, binding = 3) writeonly buffer EstBuf { uint  v[]; } est;
-layout(std430, set = 0, binding = 4) writeonly buffer FlatBuf{ float v[]; } flt;
 
-DEFINE_QUAD(guiQuad, gui, GUI_SHIFT, GUI_FLOAT, GUI_MAX)
-DEFINE_QUAD(srcQuad, src, SRC_SHIFT, SMP_FLOAT, SMP_MAXVAL)
+DEFINE_NEXT(guiNext, gui, GUI_SHIFT, GUI_FLOAT, GUI_MAX)
+DEFINE_QUAD(guiQuad, guiNext, gui, GUI_SHIFT)
+DEFINE_NEXT(srcNext, src, SRC_SHIFT, SMP_FLOAT, SMP_MAXVAL)
+DEFINE_QUAD(srcQuad, srcNext, src, SRC_SHIFT)
 
 const int SIDE = 2 * SEARCH_A + 1;
 const int AREA = SIDE * SIDE;
 const int WIN  = SIDE + 2;
 const uint NONE    = 0xFFFFFFFFu;
 const uint ID_MASK = (1u << ID_BITS) - 1u;
-const int SHARED_LEN = int(LOCAL_X) * BATCH;
+const int SHARED_LEN = int(LOCAL_X) * 8;
 
 shared float s_cell[SHARED_LEN];
 
@@ -49,6 +50,8 @@ int candidateOf(uint rank, int shift)
     int p = (((int(rank) >> 1) - shift) * 2989 & PAIR_MASK) + 1;    // 37 * 2989 = 1 mod 4096
     return CENTRE + (((rank & 1u) != 0u) ? -p : p);
 }
+
+#define ORDER(V, A, B) { uint low = min(V[A], V[B]); V[B] = max(V[A], V[B]); V[A] = low; }
 
 ivec2 blockVector(int t, int block)
 {
@@ -85,8 +88,8 @@ void main()
             ref[c * 3 + j] = guiQuad(c, guiWord(centre, 0, at.y + j), at.x).xyz;
 
     int  shift = ((px & 1) + 2 * (py & 1)) << (PAIR_BITS - 2);
-    uint keys[MATCHES];
-    [[unroll]] for (int i = 0; i < MATCHES; ++i)
+    uint keys[16];              // sorted; the last one is not used
+    [[unroll]] for (int i = 0; i < 16; ++i)
         keys[i] = NONE;
 
     for (int t = pc.tFirst; t <= pc.tLast; ++t) {
@@ -99,10 +102,13 @@ void main()
             // One row of the window at a time takes far fewer registers than all
             // of it; it meets every row of the cell that some candidate puts there.
             [[unroll]] for (int w = 0; w < WIN; ++w) {
-                int   row = guiWord(slot, 0, at.y + mv.y + w - SEARCH_A);
+                int   x    = at.x + mv.x - SEARCH_A;
+                int   word = guiWord(slot, x, at.y + mv.y + w - SEARCH_A);
+                uint  bits = BIT_OFFSET(x, GUI_SHIFT);
+                uint  carry = gui[c].v[word];
                 float line[WIN + 3];
                 [[unroll]] for (int i = 0; i < WIN; i += 4) {
-                    vec4 q = guiQuad(c, row, at.x + mv.x + i - SEARCH_A);
+                    vec4 q = guiNext(c, word + i / 4 * QUAD_WORDS(GUI_SHIFT), bits, carry);
                     line[i]     = q.x;
                     line[i + 1] = q.y;
                     line[i + 2] = q.z;
@@ -119,29 +125,40 @@ void main()
             }
         }
 
-        for (int first = 0; first < AREA; first += BATCH) {
-            [[unroll]] for (int k = 0; k < BATCH; ++k)
+        for (int first = 0; first < AREA; first += 8) {
+            [[unroll]] for (int k = 0; k < 8; ++k)
                 if (first + k < AREA)
                     s_cell[k * int(LOCAL_X) + li] = ssd[first + k];
             memoryBarrierShared();
             barrier();
-            [[unroll]] for (int k = 0; k < BATCH; ++k) {
+            uint fresh[8];
+            [[unroll]] for (int k = 0; k < 8; ++k) {
                 int cand = first + k;
-                if (cand >= AREA)
-                    break;
-                int   s = k * int(LOCAL_X) + base;
-                float d = (s_cell[s] + s_cell[s + 1]) + (s_cell[s + 8] + s_cell[s + 9]);
-                ivec2 q = pos + mv + ivec2(cand % SIDE, cand / SIDE) - SEARCH_A;
-                bool  ok = all(greaterThanEqual(q, lo)) && all(lessThanEqual(q, hi)) &&
-                           !(t == pc.tCenter && cand == AREA / 2);
-                uint key = ok ? ((floatBitsToUint(max(d, D_FLOOR)) & ~ID_MASK) |
-                                rankOf(t * AREA + cand, shift)) : NONE;
-                [[unroll]] for (int i = 0; i < MATCHES; ++i) {
-                    uint a  = keys[i];
-                    keys[i] = min(a, key);
-                    key     = max(a, key);
+                fresh[k] = NONE;
+                if (cand < AREA) {
+                    int   s = k * int(LOCAL_X) + base;
+                    float d = (s_cell[s] + s_cell[s + 1]) + (s_cell[s + 8] + s_cell[s + 9]);
+                    ivec2 q = pos + mv + ivec2(cand % SIDE, cand / SIDE) - SEARCH_A;
+                    if (all(greaterThanEqual(q, lo)) && all(lessThanEqual(q, hi)) &&
+                        !(t == pc.tCenter && cand == AREA / 2))
+                        fresh[k] = (floatBitsToUint(max(d, D_FLOOR)) & ~ID_MASK) |
+                                   rankOf(t * AREA + cand, shift);
                 }
             }
+            // Batcher's network sorts the 8 new keys ...
+            ORDER(fresh, 0, 1) ORDER(fresh, 2, 3) ORDER(fresh, 4, 5) ORDER(fresh, 6, 7)
+            ORDER(fresh, 0, 2) ORDER(fresh, 1, 3) ORDER(fresh, 4, 6) ORDER(fresh, 5, 7)
+            ORDER(fresh, 1, 2) ORDER(fresh, 5, 6)
+            ORDER(fresh, 0, 4) ORDER(fresh, 1, 5) ORDER(fresh, 2, 6) ORDER(fresh, 3, 7)
+            ORDER(fresh, 2, 4) ORDER(fresh, 3, 5)
+            ORDER(fresh, 1, 2) ORDER(fresh, 3, 4) ORDER(fresh, 5, 6)
+            // ... and a bitonic merge keeps the best 16 of them and the old ones.
+            [[unroll]] for (int k = 0; k < 8; ++k)
+                keys[8 + k] = min(keys[8 + k], fresh[7 - k]);
+            [[unroll]] for (int step = 8; step > 0; step >>= 1)
+                [[unroll]] for (int k = 0; k < 16; ++k)
+                    if ((k & step) == 0)
+                        ORDER(keys, k, (k + step) & 15)
             memoryBarrierShared();
             barrier();
         }
@@ -180,14 +197,17 @@ void main()
         float d  = uintBitsToFloat(keys[m] & ~ID_MASK) * (1.0 / float(36 * NLM_CHANNELS));
         float w  = exp(-max(d - W_SUB, 0.0) * W_INV);
         ivec2 q  = at + blockVector(t, block) + ivec2(n % SIDE, n / SIDE) - SEARCH_A;
-        int  row = srcWord(slotOf(t), 0, q.y);
+        int  row  = srcWord(slotOf(t), q.x, q.y);
+        uint bits = BIT_OFFSET(q.x, SRC_SHIFT);
         wsum  += w;
         count += 1.0;
         [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c)
             [[unroll]] for (int j = 0; j < PATCH; ++j) {
                 int  k  = c * PATCH + j;
-                vec4 v0 = srcQuad(c, row + j * SRC_STRIDE, q.x) - pivot[c];
-                vec2 v1 = srcQuad(c, row + j * SRC_STRIDE, q.x + 2).zw - pivot[c];
+                int  i  = row + j * SRC_STRIDE;
+                uint carry = src[c].v[i];
+                vec4 v0 = srcNext(c, i, bits, carry) - pivot[c];
+                vec2 v1 = srcNext(c, i + QUAD_WORDS(SRC_SHIFT), bits, carry).xy - pivot[c];
                 s1[c] += dot(v0, vec4(1.0)) + v1.x + v1.y;
                 s2[c] += dot(v0, v0) + dot(v1, v1);
                 sum0[k] += w * v0;
@@ -195,26 +215,29 @@ void main()
             }
     }
 
-    int   p    = (py % EST_ROWS) * PATCHES_X + px;
+    // A group that varies no more than the noise does is flat: use its mean.
     float norm = 1.0 / wsum;
     float inv  = 1.0 / (36.0 * count);
+    float mean[3];
     float var  = 0.0;
     [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c) {
+        mean[c] = s1[c] * inv;
+        var += s2[c] * inv - mean[c] * mean[c];
+    }
+    float flatness = clamp((1.6 - var * V_INV) * (1.0 / 0.7), 0.0, 1.0);
+
+    [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c)
         [[unroll]] for (int j = 0; j < PATCH; ++j) {
             // Kept as the difference to the noisy patch, which half floats
             // hold precisely.
             int  k  = c * PATCH + j;
             int  o  = estWord(py, px, c, j);
-            vec4 e0 = sum0[k] * norm - (srcQuad(c, self + j * SRC_STRIDE, at.x) - pivot[c]);
-            vec2 e1 = sum1[k] * norm - (srcQuad(c, self + j * SRC_STRIDE, at.x + 2).zw - pivot[c]);
+            vec4 e0 = mix(sum0[k] * norm, vec4(mean[c]), flatness) -
+                      (srcQuad(c, self + j * SRC_STRIDE, at.x) - pivot[c]);
+            vec2 e1 = mix(sum1[k] * norm, vec2(mean[c]), flatness) -
+                      (srcQuad(c, self + j * SRC_STRIDE, at.x + 2).zw - pivot[c]);
             est.v[o]     = packHalf2x16(e0.xy);
             est.v[o + 1] = packHalf2x16(e0.zw);
             est.v[o + 2] = packHalf2x16(e1);
         }
-        float mean = s1[c] * inv;
-        flt.v[p * 4 + 1 + c] = pivot[c] + mean;
-        var += s2[c] * inv - mean * mean;
-    }
-    // A group that varies no more than the noise does is flat: use its mean.
-    flt.v[p * 4] = clamp((1.6 - var * V_INV) * (1.0 / 0.7), 0.0, 1.0);
 }
