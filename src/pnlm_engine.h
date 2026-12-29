@@ -80,7 +80,7 @@ private:
 
     std::vector<int> slotFrame_;
 
-    Buffer raw_[3]{}, src_[3]{}, out_[3]{};
+    Buffer raw_[3]{}, src_[3]{}, result_[3]{}, out_[3]{};
     Buffer pyr_{}, vec_{}, est_{};
 
     ComputeProgram progLoad_{}, progDown_{}, progSearch_{}, progHalf_{}, progFull_{};

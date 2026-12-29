@@ -58,6 +58,8 @@ nlm_shaders = ['pack', 'distance', 'hblur', 'vblur', 'accum', 'finish', 'unpack'
                'tile', 'bwdif',
                'pnlm_load', 'pnlm_group', 'pnlm_merge',
                'motion_down', 'motion_search', 'motion_refine']
+shader_common = files('shaders/common.glsl', 'shaders/bwdif_kernel.glsl',
+                      'shaders/pnlm_common.glsl')
 
 nlm_spv_headers = []
 foreach name : nlm_shaders

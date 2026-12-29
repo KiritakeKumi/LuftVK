@@ -22,6 +22,7 @@ bool createBuffer(VkContext &ctx, VkDeviceSize size, BufferKind kind,
     aci.usage = VMA_MEMORY_USAGE_AUTO;
     switch (kind) {
         case BufferKind::DeviceOnly:
+            bci.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
             break;
         case BufferKind::HostWrite:
             aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |

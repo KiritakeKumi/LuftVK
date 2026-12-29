@@ -25,9 +25,8 @@ const int AREA = SIDE * SIDE;
 const int WIN  = SIDE + 2;
 const uint NONE    = 0xFFFFFFFFu;
 const uint ID_MASK = (1u << ID_BITS) - 1u;
-const int SHARED_LEN = int(LOCAL_X) * 8;
-
-shared float s_cell[SHARED_LEN];
+// Eight candidates for each of up to 128 invocations.
+shared float s_cell[1024];
 
 // Distances below what noise causes say nothing about the picture, and picking
 // the smallest of them would pick similar noise. They count as equal, and the
@@ -81,12 +80,7 @@ void main()
     ivec2 lo = min(ivec2(0), pos);
     ivec2 hi = max(ivec2(VI_DIM_X, VI_DIM_Y) - PATCH, pos);
 
-    vec3  ref[3 * 3];
     int   centre = slotOf(pc.tCenter);
-    [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c)
-        [[unroll]] for (int j = 0; j < 3; ++j) 
-            ref[c * 3 + j] = guiQuad(c, guiWord(centre, 0, at.y + j), at.x).xyz;
-
     int  shift = ((px & 1) + 2 * (py & 1)) << (PAIR_BITS - 2);
     uint keys[16];              // sorted; the last one is not used
     [[unroll]] for (int i = 0; i < 16; ++i)
@@ -99,6 +93,10 @@ void main()
         [[unroll]] for (int k = 0; k < AREA; ++k)
             ssd[k] = 0.0;
         [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c) {
+            vec3 ref[3];
+            [[unroll]] for (int j = 0; j < 3; ++j)
+                ref[j] = guiQuad(c, guiWord(centre, 0, at.y + j), at.x).xyz;
+
             // One row of the window at a time takes far fewer registers than all
             // of it; it meets every row of the cell that some candidate puts there.
             [[unroll]] for (int w = 0; w < WIN; ++w) {
@@ -118,7 +116,7 @@ void main()
                     int dy = w - j;
                     if (dy >= 0 && dy < SIDE)
                         [[unroll]] for (int dx = 0; dx < SIDE; ++dx) {
-                            vec3 e = vec3(line[dx], line[dx + 1], line[dx + 2]) - ref[c * 3 + j];
+                            vec3 e = vec3(line[dx], line[dx + 1], line[dx + 2]) - ref[j];
                             ssd[max(dy, 0) * SIDE + dx] += dot(e, e);
                         }
                 }
@@ -167,77 +165,65 @@ void main()
     if (!patchHere)
         return;
 
-    const int LEN = NLM_CHANNELS * PATCH;
-    vec4  sum0[LEN];                    // pixels 0..3 of every row
-    vec2  sum1[LEN];                    // pixels 4 and 5
-    float pivot[3], s1[3], s2[3];
-    int   self = srcWord(centre, 0, at.y);
+    // One channel after the other, which again saves registers.
+    int patchRow = srcWord(centre, 0, at.y);
     [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c) {
-        pivot[c] = srcQuad(c, self, at.x).x;
-        s1[c] = 0.0;
-        s2[c] = 0.0;
+        vec4  sum0[PATCH];              // pixels 0..3 of every row
+        vec2  sum1[PATCH];              // pixels 4 and 5
+        float pivot = srcQuad(c, patchRow, at.x).x;
+        float s1    = 0.0, s2 = 0.0;
         [[unroll]] for (int j = 0; j < PATCH; ++j) {
-            vec4 v0 = srcQuad(c, self + j * SRC_STRIDE, at.x) - pivot[c];
-            vec2 v1 = srcQuad(c, self + j * SRC_STRIDE, at.x + 2).zw - pivot[c];
-            s1[c] += dot(v0, vec4(1.0)) + v1.x + v1.y;
-            s2[c] += dot(v0, v0) + dot(v1, v1);
-            sum0[c * PATCH + j] = v0;
-            sum1[c * PATCH + j] = v1;
+            vec4 v0 = srcQuad(c, patchRow + j * SRC_STRIDE, at.x) - pivot;
+            vec2 v1 = srcQuad(c, patchRow + j * SRC_STRIDE, at.x + 2).zw - pivot;
+            s1 += dot(v0, vec4(1.0)) + v1.x + v1.y;
+            s2 += dot(v0, v0) + dot(v1, v1);
+            sum0[j] = v0;
+            sum1[j] = v1;
         }
-    }
 
-    float wsum  = 1.0;
-    float count = 1.0;
-    [[dont_unroll]] for (int m = 0; m < MATCHES; ++m) {
-        if (keys[m] == NONE)
-            break;
-        int   id = candidateOf(keys[m] & ID_MASK, shift);
-        int   t  = id / AREA;
-        int   n  = id % AREA;
-        float d  = uintBitsToFloat(keys[m] & ~ID_MASK) * (1.0 / float(36 * NLM_CHANNELS));
-        float w  = exp(-max(d - W_SUB, 0.0) * W_INV);
-        ivec2 q  = at + blockVector(t, block) + ivec2(n % SIDE, n / SIDE) - SEARCH_A;
-        int  row  = srcWord(slotOf(t), q.x, q.y);
-        uint bits = BIT_OFFSET(q.x, SRC_SHIFT);
-        wsum  += w;
-        count += 1.0;
-        [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c)
+        float wsum  = 1.0;
+        float count = 1.0;
+        [[dont_unroll]] for (int m = 0; m < MATCHES; ++m) {
+            if (keys[m] == NONE)
+                break;
+            int   id = candidateOf(keys[m] & ID_MASK, shift);
+            int   t  = id / AREA;
+            int   n  = id - t * AREA;
+            float d  = uintBitsToFloat(keys[m] & ~ID_MASK) * (1.0 / float(36 * NLM_CHANNELS));
+            float w  = exp(-max(d - W_SUB, 0.0) * W_INV);
+            ivec2 q  = at + blockVector(t, block) + ivec2(n % SIDE, n / SIDE) - SEARCH_A;
+            int  row  = srcWord(slotOf(t), q.x, q.y);
+            uint bits = BIT_OFFSET(q.x, SRC_SHIFT);
+            wsum  += w;
+            count += 1.0;
             [[unroll]] for (int j = 0; j < PATCH; ++j) {
-                int  k  = c * PATCH + j;
                 int  i  = row + j * SRC_STRIDE;
                 uint carry = src[c].v[i];
-                vec4 v0 = srcNext(c, i, bits, carry) - pivot[c];
-                vec2 v1 = srcNext(c, i + QUAD_WORDS(SRC_SHIFT), bits, carry).xy - pivot[c];
-                s1[c] += dot(v0, vec4(1.0)) + v1.x + v1.y;
-                s2[c] += dot(v0, v0) + dot(v1, v1);
-                sum0[k] += w * v0;
-                sum1[k] += w * v1;
+                vec4 v0 = srcNext(c, i, bits, carry) - pivot;
+                vec2 v1 = srcNext(c, i + QUAD_WORDS(SRC_SHIFT), bits, carry).xy - pivot;
+                s1 += dot(v0, vec4(1.0)) + v1.x + v1.y;
+                s2 += dot(v0, v0) + dot(v1, v1);
+                sum0[j] += w * v0;
+                sum1[j] += w * v1;
             }
-    }
+        }
 
-    // A group that varies no more than the noise does is flat: use its mean.
-    float norm = 1.0 / wsum;
-    float inv  = 1.0 / (36.0 * count);
-    float mean[3];
-    float var  = 0.0;
-    [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c) {
-        mean[c] = s1[c] * inv;
-        var += s2[c] * inv - mean[c] * mean[c];
-    }
-    float flatness = clamp((1.6 - var * V_INV) * (1.0 / 0.7), 0.0, 1.0);
-
-    [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c)
+        // A group that varies no more than the noise does is flat: use its mean.
+        float norm = 1.0 / wsum;
+        float inv  = 1.0 / (36.0 * count);
+        float mean = s1 * inv;
+        float flatness = clamp((1.6 - (s2 * inv - mean * mean) * V_INV) * (1.0 / 0.7), 0.0, 1.0);
         [[unroll]] for (int j = 0; j < PATCH; ++j) {
             // Kept as the difference to the noisy patch, which half floats
             // hold precisely.
-            int  k  = c * PATCH + j;
             int  o  = estWord(py, px, c, j);
-            vec4 e0 = mix(sum0[k] * norm, vec4(mean[c]), flatness) -
-                      (srcQuad(c, self + j * SRC_STRIDE, at.x) - pivot[c]);
-            vec2 e1 = mix(sum1[k] * norm, vec2(mean[c]), flatness) -
-                      (srcQuad(c, self + j * SRC_STRIDE, at.x + 2).zw - pivot[c]);
+            vec4 e0 = mix(sum0[j] * norm, vec4(mean), flatness) -
+                      (srcQuad(c, patchRow + j * SRC_STRIDE, at.x) - pivot);
+            vec2 e1 = mix(sum1[j] * norm, vec2(mean), flatness) -
+                      (srcQuad(c, patchRow + j * SRC_STRIDE, at.x + 2).zw - pivot);
             est.v[o]     = packHalf2x16(e0.xy);
             est.v[o + 1] = packHalf2x16(e0.zw);
             est.v[o + 2] = packHalf2x16(e1);
         }
+    }
 }

@@ -23,8 +23,9 @@ const int ROUND = 14;                   // candidates added up at a time
 
 // Adding up through shared memory in rounds, as an atomic addition for every
 // candidate and invocation takes several times longer than all the rest.
-shared uint s_cost[LOCAL_X * ROUND / 2];
-shared uint s_sum[2 * COSTS];
+// A single array of a plain size, see motion_search.comp.
+const int SUMS = 128 * ROUND / 2;
+shared uint s_mem[960];
 
 vec4 fetch(int c, int slot, int x, int y)
 {
@@ -48,7 +49,7 @@ void main()
     int  self = (t * BLOCKS_Y + blk.y) * BLOCKS_X + blk.x;
 
     if (cell < COSTS)
-        s_sum[side * COSTS + cell] = 0u;
+        s_mem[SUMS + side * COSTS + cell] = 0u;
 
     ivec2 mv = ivec2(0);
     float cost[COSTS];
@@ -93,7 +94,7 @@ void main()
         [[unroll]] for (int k = 0; k < ROUND; k += 2) {
             uint a = (first + k     < COSTS) ? uint(min(cost[min(first + k, AREA)]     * SCALE, 65535.0)) : 0u;
             uint b = (first + k + 1 < COSTS) ? uint(min(cost[min(first + k + 1, AREA)] * SCALE, 65535.0)) : 0u;
-            s_cost[li * (ROUND / 2) + k / 2] = a | (b << 16);
+            s_mem[li * (ROUND / 2) + k / 2] = a | (b << 16);
         }
         memoryBarrierShared();
         barrier();
@@ -102,9 +103,9 @@ void main()
             uint sum = 0u;
             [[unroll]] for (int i = 0; i < 16; ++i) {
                 int from = side * 64 + (cell & 3) * 16 + i;
-                sum += (s_cost[from * (ROUND / 2) + k / 2] >> (16u * uint(k & 1))) & 0xFFFFu;
+                sum += (s_mem[from * (ROUND / 2) + k / 2] >> (16u * uint(k & 1))) & 0xFFFFu;
             }
-            atomicAdd(s_sum[side * COSTS + first + k], sum);
+            atomicAdd(s_mem[SUMS + side * COSTS + first + k], sum);
         }
         memoryBarrierShared();
         barrier();
@@ -112,18 +113,18 @@ void main()
 
     if (live && cell == 0) {
         // Start from the middle, so that ties keep the vector.
-        int  sums = side * COSTS;
+        int  sums = SUMS + side * COSTS;
         int  best = AREA / 2;
-        uint low  = s_sum[sums + best];
+        uint low  = s_mem[sums + best];
         for (int k = 0; k < AREA; ++k)
-            if (s_sum[sums + k] < low) {
-                low  = s_sum[sums + k];
+            if (s_mem[sums + k] < low) {
+                low  = s_mem[sums + k];
                 best = k;
             }
         mv += ivec2(best % SIDE, best / SIDE) - RANGE;
         // Motion has to be worth more than what noise alone gains by choice.
         if (LEVEL == 0 &&
-            float(s_sum[sums + AREA]) * 0.98 <= float(low) + MARGIN * 65535.0 * 64.0)
+            float(s_mem[sums + AREA]) * 0.98 <= float(low) + MARGIN * 65535.0 * 64.0)
             mv = ivec2(0);
         vec.v[self] = packVector(mv);
     }

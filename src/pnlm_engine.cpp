@@ -24,9 +24,8 @@ constexpr uint32_t kPlaneX = 16;
 constexpr uint32_t kPlaneY = 8;
 constexpr uint32_t kSearchLocal = 64;
 
-constexpr int kSearchRange = 8;     // at a quarter of the resolution
-constexpr int kHalfRange   = 2;
-constexpr int kFullRange   = 2;
+constexpr int kHalfRange = 2;       // refinement of the motion at half and full size
+constexpr int kFullRange = 2;
 
 uint32_t ceilDiv(int64_t a, int64_t b) { return (uint32_t)((a + b - 1) / b); }
 
@@ -106,6 +105,7 @@ PnlmEngine::~PnlmEngine()
     for (int c = 0; c < 3; ++c) {
         destroyBuffer(*ctx_, raw_[c]);
         destroyBuffer(*ctx_, src_[c]);
+        destroyBuffer(*ctx_, result_[c]);
         destroyBuffer(*ctx_, out_[c]);
     }
     for (Buffer *b : { &pyr_, &vec_, &est_ })
@@ -208,7 +208,8 @@ bool PnlmEngine::createBuffers(std::string &err)
     for (int c = 0; c < channels_; ++c) {
         if (!createBuffer(*ctx_, rawSize, BufferKind::HostWrite, false, raw_[c], err)) return false;
         if (!createBuffer(*ctx_, srcSize, BufferKind::DeviceOnly, false, src_[c], err)) return false;
-        if (!createBuffer(*ctx_, rawPlaneBytes_, BufferKind::HostRead, false, out_[c], err)) return false;
+        if (!createBuffer(*ctx_, rawPlaneBytes_, BufferKind::DeviceOnly, false, result_[c], err)) return false;
+        if (!createBuffer(*ctx_, rawPlaneBytes_, BufferKind::HostRead, true, out_[c], err)) return false;
     }
     return createBuffer(*ctx_, pyrSize, BufferKind::DeviceOnly, false, pyr_, err) &&
            createBuffer(*ctx_, vecSize, BufferKind::DeviceOnly, false, vec_, err) &&
@@ -308,7 +309,6 @@ bool PnlmEngine::createPrograms(std::string &err)
 
     Spec search = base;
     search.localX = kSearchLocal;
-    search.range  = kSearchRange;
     Spec half = base;
     half.localX = groupLocal_;
     half.level  = 1;
@@ -328,7 +328,7 @@ bool PnlmEngine::createDescriptors(std::string &err)
 {
     struct Binding { const Buffer *buf; bool perChannel; };
     struct Set { ComputeProgram *prog; VkDescriptorSet *set; std::vector<Binding> bindings; };
-    const Binding raw{ raw_, true }, src{ src_, true }, out{ out_, true };
+    const Binding raw{ raw_, true }, src{ src_, true }, out{ result_, true };
     const Binding pyr{ &pyr_, false }, vec{ &vec_, false }, est{ &est_, false };
     std::vector<Set> sets = {
         { &progLoad_,  &dsLoad_,  { raw, src } },
@@ -487,11 +487,23 @@ bool PnlmEngine::record(const PnlmJob &job, const std::vector<int> &fresh, std::
         doneY = push.row1;
     }
 
+    // Copied rather than written by the shader: on a card, scattered writes
+    // across the bus take several times longer.
+    VkMemoryBarrier toCopy{};
+    toCopy.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    toCopy.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    toCopy.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0, 1, &toCopy, 0, nullptr, 0, nullptr);
+    const VkBufferCopy whole{ 0, 0, rawPlaneBytes_ };
+    for (int c = 0; c < channels_; ++c)
+        vk.vkCmdCopyBuffer(cmd, result_[c].buffer, out_[c].buffer, 1, &whole);
+
     VkMemoryBarrier readback{};
     readback.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    readback.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    readback.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     readback.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                             0, 1, &readback, 0, nullptr, 0, nullptr);
     if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
         err = "vkEndCommandBuffer failed";
