@@ -92,8 +92,8 @@ void main()
     const float SCALE = 65535.0 / float(CELL * CELL * ((LEVEL == 0) ? NLM_CHANNELS : 1));
     [[unroll]] for (int first = 0; first < COSTS; first += ROUND) {
         [[unroll]] for (int k = 0; k < ROUND; k += 2) {
-            uint a = (first + k     < COSTS) ? uint(min(cost[min(first + k, AREA)]     * SCALE, 65535.0)) : 0u;
-            uint b = (first + k + 1 < COSTS) ? uint(min(cost[min(first + k + 1, AREA)] * SCALE, 65535.0)) : 0u;
+            uint a = (first + k     < COSTS) ? uint(min(cost[min(first + k, AREA)]     * SCALE + 0.5, 65535.0)) : 0u;
+            uint b = (first + k + 1 < COSTS) ? uint(min(cost[min(first + k + 1, AREA)] * SCALE + 0.5, 65535.0)) : 0u;
             s_mem[li * (ROUND / 2) + k / 2] = a | (b << 16);
         }
         memoryBarrierShared();
