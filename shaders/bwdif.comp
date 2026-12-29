@@ -1,0 +1,130 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer PrevBuf { uint v[]; } prevb;
+layout(std430, set = 0, binding = 1) readonly  buffer CurBuf  { uint v[]; } curb;
+layout(std430, set = 0, binding = 2) readonly  buffer NextBuf { uint v[]; } nextb;
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf  { uint v[]; } outb;
+
+layout(push_constant) uniform Push {
+    int height;
+    int rowWords;
+    int keepParity;   // parity of the lines taken from the current frame
+    int firstField;   // 1: the kept field is the earlier one of its frame
+    int intra;        // 1: no temporal neighbour, interpolate spatially
+} pc;
+
+#define T int
+#define HALF(X)  ((X) >> 1)
+#define SHR2(X)  ((X) >> 2)
+#define SHR13(X) ((X) >> 13)
+#include "bwdif_kernel.glsl"
+#undef T
+#undef HALF
+#undef SHR2
+#undef SHR13
+
+#define T float
+#define HALF(X)  ((X) * 0.5)
+#define SHR2(X)  ((X) * 0.25)
+#define SHR13(X) ((X) * (1.0 / 8192.0))
+#include "bwdif_kernel.glsl"
+
+int sampleInt(uint w, int i)
+{
+    return (SMP_BITS <= 8) ? int((w >> uint(8 * i)) & 0xFFu)
+                           : int((w >> uint(16 * i)) & 0xFFFFu);
+}
+
+float sampleFloat(uint w, int i)
+{
+    if (SMP_FLOAT == 1)
+        return uintBitsToFloat(w);
+    vec2 hv = unpackHalf2x16(w);
+    return (i == 0) ? hv.x : hv.y;
+}
+
+// The filter is purely vertical, so one invocation handles all the samples of
+// one word and every row is loaded once. SEL picks the sample in each word.
+#define FILTER(SEL, I) \
+    ((pc.intra != 0) \
+        ? bwdifIntra(SEL(up, I), SEL(dn, I), SEL(up3, I), SEL(dn3, I)) \
+        : bwdifLine(SEL(up, I), SEL(dn, I), SEL(up3, I), SEL(dn3, I), \
+                    SEL(pUp, I), SEL(pDn, I), SEL(nUp, I), SEL(nDn, I), \
+                    before##SEL, after##SEL, edge, spatialCheck))
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int h = pc.height;
+    if (x >= pc.rowWords || y >= h)
+        return;
+
+    int idx = y * pc.rowWords + x;
+    if ((y & 1) == pc.keepParity) {
+        outb.v[idx] = curb.v[idx];
+        return;
+    }
+
+    // Rows past an edge are replaced by the nearest one on the other side.
+    int yUp  = (y > 0)     ? y - 1 : y + 1;
+    int yDn  = (y + 1 < h) ? y + 1 : y - 1;
+    int yUp3 = (y > 2)     ? y - 3 : y + 1;
+    int yDn3 = (y + 3 < h) ? y + 3 : y - 1;
+
+    uint up  = curb.v[yUp  * pc.rowWords + x];
+    uint dn  = curb.v[yDn  * pc.rowWords + x];
+    uint up3 = curb.v[yUp3 * pc.rowWords + x];
+    uint dn3 = curb.v[yDn3 * pc.rowWords + x];
+
+    uint pUp = 0u, pDn = 0u, nUp = 0u, nDn = 0u;
+    uint before[5], after[5];
+    if (pc.intra == 0) {
+        pUp = prevb.v[yUp * pc.rowWords + x];
+        pDn = prevb.v[yDn * pc.rowWords + x];
+        nUp = nextb.v[yUp * pc.rowWords + x];
+        nDn = nextb.v[yDn * pc.rowWords + x];
+    }
+    for (int k = 0; k < 5; ++k) {
+        before[k] = 0u;
+        after[k]  = 0u;
+        if (pc.intra == 0) {
+            int row = clamp(y + 2 * k - 4, 0, h - 1) * pc.rowWords + x;
+            uint c  = curb.v[row];
+            before[k] = (pc.firstField != 0) ? prevb.v[row] : c;
+            after[k]  = (pc.firstField != 0) ? c : nextb.v[row];
+        }
+    }
+
+    bool edge         = (y < 4) || (y + 5 > h);
+    bool spatialCheck = !((y < 2) || (y + 3 > h));
+
+    uint word = 0u;
+    for (int i = 0; i < SMP_PER_WORD; ++i) {
+        if (SMP_FLOAT == 0) {
+            int beforesampleInt[5], aftersampleInt[5];
+            for (int k = 0; k < 5; ++k) {
+                beforesampleInt[k] = sampleInt(before[k], i);
+                aftersampleInt[k]  = sampleInt(after[k], i);
+            }
+            int v = clamp(FILTER(sampleInt, i), 0, int(SMP_MAXVAL));
+            word |= uint(v) << uint(i * (32 / SMP_PER_WORD));
+        } else {
+            float beforesampleFloat[5], aftersampleFloat[5];
+            for (int k = 0; k < 5; ++k) {
+                beforesampleFloat[k] = sampleFloat(before[k], i);
+                aftersampleFloat[k]  = sampleFloat(after[k], i);
+            }
+            float v = FILTER(sampleFloat, i);
+            if (SMP_FLOAT == 1)
+                word = floatBitsToUint(v);
+            else
+                word |= packHalfRTE(v) << uint(i * 16);
+        }
+    }
+    outb.v[idx] = word;
+}

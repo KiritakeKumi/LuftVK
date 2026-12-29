@@ -41,4 +41,36 @@ float u1Decode(uint w, int c)
 
 #define U1_GET(BUF, IDX, C) u1Decode(BUF[U1_SLOT(C)].v[IDX], (C))
 
+uint packHalfRTE(float v)
+{
+    uint x    = floatBitsToUint(v);
+    uint sign = (x >> 16) & 0x8000u;
+    uint E    = (x >> 23) & 0xFFu;
+    uint man  = x & 0x7FFFFFu;
+
+    if (E == 0xFFu)
+        return sign | 0x7C00u | (man != 0u ? 0x200u : 0u);
+
+    int exp = int(E) - 112;
+    if (exp >= 0x1F)
+        return sign | 0x7C00u;
+
+    if (exp <= 0) {
+        if (exp < -10)
+            return sign;
+        man |= 0x800000u;
+        uint shift = uint(14 - exp);
+        uint h     = man >> shift;
+        uint rem   = man & ((1u << shift) - 1u);
+        uint mid   = 1u << (shift - 1u);
+        if (rem > mid || (rem == mid && (h & 1u) != 0u)) ++h;
+        return sign | h;
+    }
+
+    uint h   = (uint(exp) << 10) | (man >> 13);
+    uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+    return sign | h;
+}
+
 #endif

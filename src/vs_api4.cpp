@@ -1,4 +1,5 @@
 #include "luftvk_core.h"
+#include "vs_deint4.h"
 
 #include <VapourSynth4.h>
 #include <VSHelper4.h>
@@ -339,4 +340,5 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI
                              "mode_9_to_15bits:int:opt",
                              "clip:vnode;",
                              filterCreate, nullptr, plugin);
+    registerDeinterlace(plugin, vspapi);
 }

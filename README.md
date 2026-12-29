@@ -100,6 +100,20 @@ core.luftvk.LuftVK(src16, d=2, a=2, s=1, channels="Y",  h=0.6, device_type="GPU"
 
 core.luftvk.LuftVK(src16, d=1, a=1, s=1, channels="UV", h=0.4, device_type="GPU")
 
+### Deinterlacing
+
+core.luftvk.Deinterlace(clip, order=-1, rate=1, detect=1, device_id=0)
+
+BWDIF as a compute shader. Integer clips give the same output as the CPU filter of FFmpeg's master branch. Deinterlace before denoising.
+
+- `order`: field order, 1 for top field first, 0 for bottom field first, -1 to find out from the pictures. Where they leave it open, `_FieldBased` decides.
+- `rate`: 1 for one frame per frame, 2 for one frame per field.
+- `detect`: 1 to deinterlace only the frames found to be interlaced and pass the others through untouched, 0 to deinterlace every frame.
+
+Output frames carry `LuftVK_Deinterlaced` and, when that is 1, `LuftVK_TopFieldFirst`.
+
+Telecined film is better served by field matching and decimation (IVTC), which this filter does not do. Combing buried in very strong noise is not detected; use `detect=0` for such clips. The function needs VapourSynth API 4.
+
 
 ## Performance
 

@@ -54,8 +54,9 @@ embed_spv = files('tools/embed_spv.py')
 shader_args = ['--target-env=vulkan1.3', '-O']
 shader_inc  = ['-I', meson.current_source_dir() / 'shaders']
 
-nlm_shaders = ['pack', 'distance', 'hblur', 'vblur', 'accum', 'finish', 'unpack']
-shader_common = files('shaders/common.glsl')
+nlm_shaders = ['pack', 'distance', 'hblur', 'vblur', 'accum', 'finish', 'unpack',
+               'bwdif']
+shader_common = files('shaders/common.glsl', 'shaders/bwdif_kernel.glsl')
 
 nlm_spv_headers = []
 foreach name : nlm_shaders
@@ -172,6 +173,8 @@ luftvk_engine = static_library('luftvk_engine',
   'src/vk_context.cpp',
   'src/vk_pipeline.cpp',
   'src/nlm_engine.cpp',
+  'src/deint_engine.cpp',
+  'src/comb_detect.cpp',
   nlm_spv_headers,
   include_directories : include_directories('src'),
   dependencies : [vma_dep],
@@ -185,6 +188,7 @@ engine_dep = declare_dependency(
 luftvk = shared_library('LuftVK',
   'src/vs_api3.cpp',
   'src/vs_api4.cpp',
+  'src/vs_deint4.cpp',
   cpp_args : vs_inc_args,
   dependencies : [engine_dep],
   name_prefix : '',
