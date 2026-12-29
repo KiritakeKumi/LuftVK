@@ -122,8 +122,13 @@ Measured end-to-end through `vspipe` (VapourSynth R78) on deterministic input, r
 | GPU | LuftVK | ms/frame | KNLMeansCL |
 |-----|-------:|---------:|------------|
 | NVIDIA RTX 4060 | 31.09 fps | 32.2 | 32.63 fps |
-| Qualcomm Adreno X1-85 (Snapdragon X Elite) | 5.71 fps | ~175 | does not run |
+| Qualcomm Adreno X1-85 (Snapdragon X Elite) | 23.2 fps | ~43 | does not run |
+| Moore Threads MTT S30 (PowerVR BXT-32-1024 MC2, PCIe x1) | 8.8 fps | ~114 | not tested |
 | PowerVR B-Series BXT-32-1024 MC1 | 2.17 fps | ~461 | not tested |
+
+The Adreno and S30 rows are for the fused pass (`shaders/tile.comp`), the others from before it; the same two GPUs did 6.2 and 1.06 fps without it. The Adreno row was taken through VapourSynth's Python API, the S30 row with `nlm_bench`, the engine alone.
+
+`nlm_bench` needs no VapourSynth: build it with `-Dtools=true`, or with `tools/build_bench.sh` where Meson and glslc are missing. `nlm_bench ref=1` compares the fused pass with the separate passes, which give the same output. Setting `ocl_x`, `ocl_y` and `ocl_r` selects the separate passes.
 
 
 ## Tips
