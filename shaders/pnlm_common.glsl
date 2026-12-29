@@ -35,6 +35,8 @@ layout(constant_id = 45) const int   PYR_SLOT   = 1;
 layout(constant_id = 46) const int   LEVEL      = 0;
 layout(constant_id = 47) const int   CELL       = 3;
 layout(constant_id = 48) const int   RANGE      = 2;
+layout(constant_id = 49) const float MARGIN     = 0.0;  // mean difference that motion must gain
+layout(constant_id = 50) const float D_FLOOR    = 0.0;  // patch distance that noise alone causes
 
 layout(push_constant) uniform Push {
     int slotBase;       // ring slot of time index 0

@@ -25,6 +25,28 @@ const int SHARED_LEN = int(LOCAL_X) * BATCH;
 
 shared float s_cell[SHARED_LEN];
 
+// Distances below what noise causes say nothing about the picture, and picking
+// the smallest of them would pick similar noise. They count as equal, and the
+// rank decides: candidates are numbered in pairs that lie opposite each other in space and
+// time, which are ranked by a permutation that differs between the patches
+// that overlap, so that these average different samples.
+const int CENTRE    = SLOTS * AREA / 2;
+const int PAIR_BITS = ID_BITS - 1;
+const int PAIR_MASK = (1 << PAIR_BITS) - 1;
+
+uint rankOf(int n, int shift)
+{
+    int s = n - CENTRE;
+    int p = ((abs(s) - 1) * 37 + shift) & PAIR_MASK;
+    return uint(2 * p + (s < 0 ? 1 : 0));
+}
+
+int candidateOf(uint rank, int shift)
+{
+    int p = (((int(rank) >> 1) - shift) * 2989 & PAIR_MASK) + 1;    // 37 * 2989 = 1 mod 4096
+    return CENTRE + (((rank & 1u) != 0u) ? -p : p);
+}
+
 ivec2 blockVector(int t, int block)
 {
     return (MOTION != 0 && t != pc.tCenter) ? unpackVector(vec.v[t * BLOCKS_X * BLOCKS_Y + block])
@@ -59,6 +81,7 @@ void main()
         for (int i = 0; i < 9; ++i)
             ref[c * 9 + i] = GUI_GET(gui, c, centre, at.x + i % 3, at.y + i / 3);
 
+    int  shift = ((px & 1) + 2 * (py & 1)) << (PAIR_BITS - 2);
     uint keys[MATCHES];
     for (int i = 0; i < MATCHES; ++i)
         keys[i] = NONE;
@@ -102,7 +125,8 @@ void main()
                 ivec2 q = pos + mv + ivec2(cand % SIDE, cand / SIDE) - SEARCH_A;
                 bool  ok = all(greaterThanEqual(q, lo)) && all(lessThanEqual(q, hi)) &&
                            !(t == pc.tCenter && cand == AREA / 2);
-                uint key = ok ? ((floatBitsToUint(d) & ~ID_MASK) | uint(t * AREA + cand)) : NONE;
+                uint key = ok ? ((floatBitsToUint(max(d, D_FLOOR)) & ~ID_MASK) |
+                                rankOf(t * AREA + cand, shift)) : NONE;
                 for (int i = 0; i < MATCHES; ++i) {
                     uint a  = keys[i];
                     keys[i] = min(a, key);
@@ -129,7 +153,7 @@ void main()
             weight[i] = -1.0;
             continue;
         }
-        int   id = int(keys[i] & ID_MASK);
+        int   id = candidateOf(keys[i] & ID_MASK, shift);
         int   t  = id / AREA;
         int   c  = id % AREA;
         float d  = uintBitsToFloat(keys[i] & ~ID_MASK) * (1.0 / float(36 * NLM_CHANNELS));

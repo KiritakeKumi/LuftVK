@@ -25,7 +25,7 @@ constexpr uint32_t kPlaneY = 8;
 constexpr uint32_t kSearchLocal = 64;
 
 constexpr int kSearchRange = 8;     // at a quarter of the resolution
-constexpr int kHalfRange   = 1;
+constexpr int kHalfRange   = 2;
 constexpr int kFullRange   = 2;
 
 uint32_t ceilDiv(int64_t a, int64_t b) { return (uint32_t)((a + b - 1) / b); }
@@ -47,6 +47,7 @@ struct PnlmEngine::Spec {
     int32_t  patchesX = 1, patchesY = 1, blocksX = 1, blocksY = 1, estRows = 1;
     int32_t  motion = 0, pyrW1 = 1, pyrW2 = 1, pyrOff2 = 0, pyrSlot = 1;
     int32_t  level = 0, cell = 3, range = 2;
+    float    margin = 0.0f, dFloor = 0.0f;
 };
 
 struct PnlmEngine::Push {
@@ -235,6 +236,7 @@ bool PnlmEngine::createPrograms(std::string &err)
         LUFTVK_SPEC(41, motion),     LUFTVK_SPEC(42, pyrW1),     LUFTVK_SPEC(43, pyrW2),
         LUFTVK_SPEC(44, pyrOff2),    LUFTVK_SPEC(45, pyrSlot),   LUFTVK_SPEC(46, level),
         LUFTVK_SPEC(47, cell),       LUFTVK_SPEC(48, range),
+        LUFTVK_SPEC(49, margin),     LUFTVK_SPEC(50, dFloor),
 #undef LUFTVK_SPEC
     };
 
@@ -261,7 +263,7 @@ bool PnlmEngine::createPrograms(std::string &err)
     base.slots     = slots_;
     base.searchA   = p_.a;
     const int area = (2 * p_.a + 1) * (2 * p_.a + 1);
-    base.idBits    = 1;
+    base.idBits    = 4;
     while ((1 << base.idBits) < area * slots_)
         ++base.idBits;
     base.patchesX  = patchesX_;
@@ -278,8 +280,10 @@ bool PnlmEngine::createPrograms(std::string &err)
     // Two noisy copies of a patch differ by 2 sigma^2 per pixel.
     const float var = (p_.sigma / 255.0f) * (p_.sigma / 255.0f);
     base.wSub = 2.0f * var;
-    base.wInv = 1.0f / (4.0f * var);
+    base.wInv = 1.0f / var;
     base.vInv = 1.0f / var;
+    base.dFloor = 2.0f * var * 36.0f * (float)channels_;
+    base.margin = 0.15f * p_.sigma / 255.0f;
 
     auto make = [&](const uint32_t *spv, size_t size, const std::vector<uint32_t> &bindings,
                     const Spec &s, const char *name, ComputeProgram &prog) {

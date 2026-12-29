@@ -85,7 +85,7 @@ void main()
             }
         mv += ivec2(best % SIDE, best / SIDE) - RANGE;
         // Motion has to be worth more than what noise alone gains by choice.
-        if (LEVEL == 0 && float(s_sum[sums + AREA]) * 0.98 <= float(low))
+        if (LEVEL == 0 && float(s_sum[sums + AREA]) * 0.98 <= float(low) + MARGIN * 65536.0 * float(64 * CELL2))
             mv = ivec2(0);
         vec.v[self] = packVector(mv);
     }
