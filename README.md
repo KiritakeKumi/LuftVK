@@ -100,6 +100,20 @@ core.luftvk.LuftVK(src16, d=2, a=2, s=1, channels="Y",  h=0.6, device_type="GPU"
 
 core.luftvk.LuftVK(src16, d=1, a=1, s=1, channels="UV", h=0.4, device_type="GPU")
 
+### PNLM
+
+core.luftvk.PNLM(clip, d=2, a=2, sigma=3.0, mc=1, channels="auto", device_id=0, info=0)
+
+NLMeans on overlapping 6×6 patches, with a search in the neighbouring frames that follows the motion. It keeps more detail than `LuftVK` and is several times faster. Accepts 8 to 16 bit integer, half and single precision clips.
+
+- `d`: frames used on either side, 0 to 7. 0 denoises every frame on its own.
+- `a`: search radius within a frame, 1 to 8.
+- `sigma`: standard deviation of the noise, on a scale of 0 to 255 for every format. Set it to the noise that is there; up to 1.2 times that for a smoother picture.
+- `mc`: 1 to follow motion, 0 to search the same place in every frame. 0 is faster and as good for still pictures.
+- `channels`: as for `LuftVK`. For 4:2:0 clips run it twice, with "Y" and "UV".
+
+Slow fades that stay below the noise are averaged over the neighbouring frames; use a smaller `d` there. The function needs VapourSynth API 4.
+
 ### Deinterlacing
 
 core.luftvk.Deinterlace(clip, order=-1, rate=1, detect=1, device_id=0)
@@ -129,6 +143,17 @@ Measured end-to-end through `vspipe` (VapourSynth R78) on deterministic input, r
 The Adreno and S30 rows are for the fused pass (`shaders/tile.comp`), the others from before it; the same two GPUs did 6.2 and 1.06 fps without it. The Adreno row was taken through VapourSynth's Python API, the S30 row with `nlm_bench`, the engine alone.
 
 `nlm_bench` needs no VapourSynth: build it with `-Dtools=true`, or with `tools/build_bench.sh` where Meson and glslc are missing. `nlm_bench ref=1` compares the fused pass with the separate passes, which give the same output. Setting `ocl_x`, `ocl_y` and `ocl_r` selects the separate passes.
+
+PNLM at 1920×1080 8 bit, frames per second. The Adreno rows were taken through VapourSynth's Python API; the S30 rows are the engine alone, 4:2:0 computed from separate runs for luma and chroma.
+
+| GPU | Clip | `d=1, mc=0` | `d=1` | `d=2, mc=0` | `d=2` |
+|-----|------|---:|---:|---:|---:|
+| Qualcomm Adreno X1-85 | Gray | 142 | 103 | 110 | 69 |
+| | 4:2:0 | 106 | 76 | 86 | 52 |
+| | 4:4:4 | 60 | 43 | 50 | 36 |
+| Moore Threads MTT S30 | Gray | 29.9 | 24.2 | 25.7 | 18.2 |
+| | 4:2:0 | 20.2 | 16.6 | 17.4 | 12.7 |
+| | 4:4:4 | 10.9 | 9.5 | 9.4 | 7.7 |
 
 
 ## Tips

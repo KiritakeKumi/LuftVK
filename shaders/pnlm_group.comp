@@ -75,7 +75,7 @@ void main()
     // Candidates may not reach further outside the frame than the patch itself:
     // mirrored noise would match the noise it was copied from.
     ivec2 lo = min(ivec2(0), pos);
-    ivec2 hi = max(ivec2(VI_DIM_X, VI_DIM_Y) - PATCH, pos);
+    ivec2 hi = max(ivec2(VI_DIM_X, VI_DIM_Y), pos + PATCH) - PATCH;
 
     int  centre = slotOf(pc.tCenter);
     int  shift  = ((px & 1) + 2 * (py & 1)) << (PAIR_BITS - 2);
