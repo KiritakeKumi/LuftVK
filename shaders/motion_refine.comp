@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #include "pnlm_common.glsl"
 
 // Doubles the vectors of the coarser level and refines them by RANGE. Each of
@@ -7,75 +8,103 @@
 
 layout(local_size_x_id = 0) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint  v[]; } src[3];
-layout(std430, set = 0, binding = 1) readonly buffer PyrBuf { float v[]; } pyr;
-layout(std430, set = 0, binding = 2)          buffer VecBuf { int   v[]; } vec;
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint v[]; } src[3];
+layout(std430, set = 0, binding = 1) readonly buffer PyrBuf { uint v[]; } pyr;
+layout(std430, set = 0, binding = 2)          buffer VecBuf { int  v[]; } vec;
+
+DEFINE_QUAD(srcQuad, src, SRC_SHIFT, SMP_FLOAT, SMP_MAXVAL)
 
 const int SIDE  = 2 * RANGE + 1;
 const int AREA  = SIDE * SIDE;
+const int COSTS = AREA + 1;             // the last one is that of no motion
 const int WIN   = CELL + 2 * RANGE;
 const int WIN2  = WIN * WIN;
-const int CELL2 = CELL * CELL;
+const int ROUND = 14;                   // candidates added up at a time
 
-shared uint s_sum[2 * (AREA + 1)];
+// Adding up through shared memory in rounds, as an atomic addition for every
+// candidate and invocation takes several times longer than all the rest.
+shared uint s_cost[LOCAL_X * ROUND / 2];
+shared uint s_sum[2 * COSTS];
 
-float fetch(int c, int slot, ivec2 p)
+vec4 fetch(int c, int slot, int x, int y)
 {
     if (LEVEL == 0)
-        return SRC_GET(src, c, slot, p.x, p.y);
-    return pyr.v[slot * PYR_SLOT + p.y * PYR_W1 + p.x];
+        return srcQuad(c, srcWord(slot, 0, y), x);
+    int  i = slot * PYR_SLOT + y * PYR_W1 + (x >> 2);
+    uint o = uint(x & 3) * 8u;
+    uint a = pyr.v[i], b = pyr.v[i + 1];
+    return unpackUnorm4x8((o == 0u) ? a : ((a >> o) | (b << (32u - o))));
 }
 
 void main()
 {
     int  li   = int(gl_LocalInvocationID.x);
+    int  cell = li & 63;
     int  side = li >> 6;
     int  t    = int(gl_WorkGroupID.z) + pc.tFirst;
     ivec2 blk = ivec2(gl_WorkGroupID.xy);
     blk.x     = blk.x * (int(LOCAL_X) >> 6) + side;
     bool live = t != pc.tCenter && blk.x < BLOCKS_X;
-    int  sums = side * (AREA + 1);
+    int  self = (t * BLOCKS_Y + blk.y) * BLOCKS_X + blk.x;
 
-    if ((li & 63) <= AREA)
-        s_sum[sums + (li & 63)] = 0u;
-    memoryBarrierShared();
-    barrier();
+    if (cell < COSTS)
+        s_sum[side * COSTS + cell] = 0u;
 
-    int   self = (t * BLOCKS_Y + blk.y) * BLOCKS_X + blk.x;
-    ivec2 mv   = ivec2(0);
+    ivec2 mv = ivec2(0);
+    float cost[COSTS];
+    [[unroll]] for (int k = 0; k < COSTS; ++k)
+        cost[k] = 0.0;
     if (live) {
         mv = 2 * unpackVector(vec.v[self]);
         ivec2 at = ((blk * BLOCK_SIDE * STEP - STEP + PAD + 12) >> LEVEL) - 4 * CELL +
-                   CELL * ivec2(li & 7, (li >> 3) & 7);
+                   CELL * ivec2(cell & 7, cell >> 3);
         int   ref = slotOf(pc.tCenter), oth = slotOf(t);
-        float cost[AREA];
-        float still = 0.0;
-        for (int k = 0; k < AREA; ++k)
-            cost[k] = 0.0;
-        for (int c = 0; c < ((LEVEL == 0) ? NLM_CHANNELS : 1); ++c) {
+        [[unroll]] for (int c = 0; c < ((LEVEL == 0) ? NLM_CHANNELS : 1); ++c) {
             float win[WIN2];
-            for (int j = 0; j < WIN; ++j)
-                for (int i = 0; i < WIN; ++i)
-                    win[j * WIN + i] = fetch(c, oth, at + mv + ivec2(i, j) - RANGE);
-            for (int i = 0; i < CELL2; ++i) {
-                ivec2 o = ivec2(i % CELL, i / CELL);
-                float r = fetch(c, ref, at + o);
-                if (LEVEL == 0)
-                    still += abs(r - fetch(c, oth, at + o));
-                for (int k = 0; k < AREA; ++k)
-                    cost[k] += abs(r - win[(k / SIDE + o.y) * WIN + k % SIDE + o.x]);
+            [[unroll]] for (int j = 0; j < WIN; ++j)
+                [[unroll]] for (int i = 0; i < WIN; i += 4) {
+                    vec4 q = fetch(c, oth, at.x + mv.x + i - RANGE, at.y + mv.y + j - RANGE);
+                    [[unroll]] for (int e = 0; e < 4; ++e)
+                        if (i + e < WIN)
+                            win[j * WIN + i + e] = q[e];
+                }
+            [[unroll]] for (int j = 0; j < CELL; ++j) {
+                vec4 r = fetch(c, ref, at.x, at.y + j);
+                vec4 z = (LEVEL == 0) ? abs(r - fetch(c, oth, at.x, at.y + j)) : vec4(0.0);
+                [[unroll]] for (int i = 0; i < CELL; ++i) {
+                    cost[AREA] += z[i];
+                    [[unroll]] for (int k = 0; k < AREA; ++k)
+                        cost[k] += abs(r[i] - win[(k / SIDE + j) * WIN + k % SIDE + i]);
+                }
             }
         }
-        float scale = 65536.0 / float((LEVEL == 0) ? NLM_CHANNELS : 1);
-        for (int k = 0; k < AREA; ++k)
-            atomicAdd(s_sum[sums + k], uint(min(cost[k], float(3 * CELL2)) * scale));
-        atomicAdd(s_sum[sums + AREA], uint(min(still, float(3 * CELL2)) * scale));
     }
-    memoryBarrierShared();
-    barrier();
 
-    if (live && (li & 63) == 0) {
+    const float SCALE = 65535.0 / float(CELL * CELL * ((LEVEL == 0) ? NLM_CHANNELS : 1));
+    [[unroll]] for (int first = 0; first < COSTS; first += ROUND) {
+        [[unroll]] for (int k = 0; k < ROUND; k += 2) {
+            uint a = (first + k     < COSTS) ? uint(min(cost[min(first + k, AREA)]     * SCALE, 65535.0)) : 0u;
+            uint b = (first + k + 1 < COSTS) ? uint(min(cost[min(first + k + 1, AREA)] * SCALE, 65535.0)) : 0u;
+            s_cost[li * (ROUND / 2) + k / 2] = a | (b << 16);
+        }
+        memoryBarrierShared();
+        barrier();
+        int k = cell >> 2;
+        if (k < ROUND && first + k < COSTS) {
+            uint sum = 0u;
+            [[unroll]] for (int i = 0; i < 16; ++i) {
+                int from = side * 64 + (cell & 3) * 16 + i;
+                sum += (s_cost[from * (ROUND / 2) + k / 2] >> (16u * uint(k & 1))) & 0xFFFFu;
+            }
+            atomicAdd(s_sum[side * COSTS + first + k], sum);
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    if (live && cell == 0) {
         // Start from the middle, so that ties keep the vector.
+        int  sums = side * COSTS;
         int  best = AREA / 2;
         uint low  = s_sum[sums + best];
         for (int k = 0; k < AREA; ++k)
@@ -85,7 +114,8 @@ void main()
             }
         mv += ivec2(best % SIDE, best / SIDE) - RANGE;
         // Motion has to be worth more than what noise alone gains by choice.
-        if (LEVEL == 0 && float(s_sum[sums + AREA]) * 0.98 <= float(low) + MARGIN * 65536.0 * float(64 * CELL2))
+        if (LEVEL == 0 &&
+            float(s_sum[sums + AREA]) * 0.98 <= float(low) + MARGIN * 65535.0 * 64.0)
             mv = ivec2(0);
         vec.v[self] = packVector(mv);
     }

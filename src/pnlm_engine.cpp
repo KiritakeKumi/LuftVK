@@ -47,7 +47,7 @@ struct PnlmEngine::Spec {
     int32_t  patchesX = 1, patchesY = 1, blocksX = 1, blocksY = 1, estRows = 1;
     int32_t  motion = 0, pyrW1 = 1, pyrW2 = 1, pyrOff2 = 0, pyrSlot = 1;
     int32_t  level = 0, cell = 3, range = 2;
-    float    margin = 0.0f, dFloor = 0.0f;
+    float    margin = 0.0f, dFloor = 0.0f, pyrBias = 0.0f;
 };
 
 struct PnlmEngine::Push {
@@ -136,9 +136,9 @@ bool PnlmEngine::init(std::string &err)
     // As far as a block may stick out, plus how far its search window can go.
     pad_         = ((p_.mc ? 70 : 28) + p_.a + 7) / 8 * 8;
     padHeight_   = (p_.height + 2 * pad_ + 3) / 4 * 4;
-    strideWords_ = (p_.width + 2 * pad_ + 3) / 4 * 4 / perWord;
+    strideWords_ = (p_.width + 2 * pad_ + 15) / 16 * 16 / perWord;
     slotWords_   = strideWords_ * padHeight_;
-    pyrW1_ = strideWords_ * perWord / 2;
+    pyrW1_ = strideWords_ * perWord / 8;
     pyrH1_ = padHeight_ / 2;
     pyrW2_ = pyrW1_ / 2;
     pyrH2_ = pyrH1_ / 2;
@@ -236,7 +236,7 @@ bool PnlmEngine::createPrograms(std::string &err)
         LUFTVK_SPEC(41, motion),     LUFTVK_SPEC(42, pyrW1),     LUFTVK_SPEC(43, pyrW2),
         LUFTVK_SPEC(44, pyrOff2),    LUFTVK_SPEC(45, pyrSlot),   LUFTVK_SPEC(46, level),
         LUFTVK_SPEC(47, cell),       LUFTVK_SPEC(48, range),
-        LUFTVK_SPEC(49, margin),     LUFTVK_SPEC(50, dFloor),
+        LUFTVK_SPEC(49, margin),     LUFTVK_SPEC(50, dFloor),    LUFTVK_SPEC(51, pyrBias),
 #undef LUFTVK_SPEC
     };
 
@@ -276,6 +276,11 @@ bool PnlmEngine::createPrograms(std::string &err)
     base.pyrW2     = pyrW2_;
     base.pyrOff2   = pyrW1_ * pyrH1_;
     base.pyrSlot   = base.pyrOff2 + pyrW2_ * pyrH2_;
+
+    if (p_.sampleType == SampleType::Float && p_.channels == ChannelMode::UV)
+        base.pyrBias = 0.5f;
+    if (p_.sampleType == SampleType::Float && p_.channels == ChannelMode::YUV)
+        base.pyrBias = 1.0f / 3.0f;
 
     // Two noisy copies of a patch differ by 2 sigma^2 per pixel.
     const float var = (p_.sigma / 255.0f) * (p_.sigma / 255.0f);

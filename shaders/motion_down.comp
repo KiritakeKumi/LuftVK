@@ -3,12 +3,21 @@
 #include "pnlm_common.glsl"
 
 // Halves a frame for the motion search: level 1 from the frame, with the mean
-// of its channels, level 2 from level 1.
+// of its channels, level 2 from level 1. Both hold 8 bits per sample, one
+// invocation writes four of them.
 
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint  v[]; } src[3];
-layout(std430, set = 0, binding = 1)          buffer PyrBuf { float v[]; } pyr;
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint v[]; } src[3];
+layout(std430, set = 0, binding = 1)          buffer PyrBuf { uint v[]; } pyr;
+
+DEFINE_QUAD(srcQuad, src, SRC_SHIFT, SMP_FLOAT, SMP_MAXVAL)
+
+vec4 halve(vec4 a, vec4 b, vec4 c, vec4 d)
+{
+    vec4 l = a + c, r = b + d;
+    return vec4(l.x + l.y, l.z + l.w, r.x + r.y, r.z + r.w) * 0.25;
+}
 
 void main()
 {
@@ -19,18 +28,20 @@ void main()
     if (p.x >= w || (p.y + 1) * w > end)
         return;
 
-    float sum = 0.0;
-    for (int k = 0; k < 4; ++k) {
-        ivec2 q = 2 * p + ivec2(k & 1, k >> 1);
-        if (pc.level == 1) {
-            for (int c = 0; c < NLM_CHANNELS; ++c)
-                sum += SRC_GET(src, c, pc.slot, q.x, q.y);
-        } else {
-            sum += pyr.v[base + q.y * PYR_W1 + q.x];
+    vec4 sum = vec4(0.0);
+    if (pc.level == 1) {
+        for (int c = 0; c < NLM_CHANNELS; ++c) {
+            int row = srcWord(pc.slot, 0, 2 * p.y);
+            int x   = 8 * p.x;
+            sum += halve(srcQuad(c, row, x), srcQuad(c, row, x + 4),
+                         srcQuad(c, row + SRC_STRIDE, x), srcQuad(c, row + SRC_STRIDE, x + 4));
         }
+        sum = sum * (1.0 / float(NLM_CHANNELS)) + PYR_BIAS;
+        pyr.v[base + p.y * w + p.x] = packUnorm4x8(sum);
+    } else {
+        int at = base + 2 * p.y * PYR_W1 + 2 * p.x;
+        sum = halve(unpackUnorm4x8(pyr.v[at]), unpackUnorm4x8(pyr.v[at + 1]),
+                    unpackUnorm4x8(pyr.v[at + PYR_W1]), unpackUnorm4x8(pyr.v[at + PYR_W1 + 1]));
+        pyr.v[base + PYR_OFF2 + p.y * w + p.x] = packUnorm4x8(sum);
     }
-    if (pc.level == 1)
-        pyr.v[base + p.y * w + p.x] = sum * (0.25 / float(NLM_CHANNELS));
-    else
-        pyr.v[base + PYR_OFF2 + p.y * w + p.x] = sum * 0.25;
 }

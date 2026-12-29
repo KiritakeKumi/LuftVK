@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #include "pnlm_common.glsl"
 
 // Full search at a quarter of the resolution, one workgroup per block and
@@ -8,17 +9,26 @@
 
 layout(local_size_x_id = 0) in;
 
-layout(std430, set = 0, binding = 0) readonly  buffer PyrBuf { float v[]; } pyr;
-layout(std430, set = 0, binding = 1) writeonly buffer VecBuf { int   v[]; } vec;
+layout(std430, set = 0, binding = 0) readonly  buffer PyrBuf { uint v[]; } pyr;
+layout(std430, set = 0, binding = 1) writeonly buffer VecBuf { int  v[]; } vec;
 
-const int N     = 8;
-const int SIDE  = 2 * RANGE + 1;
-const int WIN   = N + 2 * RANGE;
-const int WIN2  = WIN * WIN;
+const int N         = 8;
+const int SIDE      = 2 * RANGE + 1;
+const int WIN       = N + 2 * RANGE;
+const int WIN_WORDS = WIN / 4 + 1;      // RANGE is a multiple of 4
+const int WIN_LEN   = WIN * WIN_WORDS;
 
-shared float s_ref[N * N];
-shared float s_win[WIN2];
-shared uint  s_best;
+shared uint s_ref[N * N / 4];
+shared uint s_win[WIN_LEN];
+shared uint s_best;
+
+uint fourAt(uint a, uint b, uint o) { return (o == 0u) ? a : ((a >> o) | (b << (32u - o))); }
+
+uint fetch(int row, int x)
+{
+    int i = row + (x >> 2);
+    return fourAt(pyr.v[i], pyr.v[i + 1], uint(x & 3) * 8u);
+}
 
 void main()
 {
@@ -32,10 +42,11 @@ void main()
     int   oth = slotOf(t) * PYR_SLOT + PYR_OFF2;
 
     if (live) {
-        for (int i = li; i < N * N; i += int(LOCAL_X))
-            s_ref[i] = pyr.v[ref + (at.y + i / N) * PYR_W2 + at.x + i % N];
-        for (int i = li; i < WIN2; i += int(LOCAL_X))
-            s_win[i] = pyr.v[oth + (at.y + i / WIN - RANGE) * PYR_W2 + at.x + i % WIN - RANGE];
+        for (int i = li; i < N * N / 4; i += int(LOCAL_X))
+            s_ref[i] = fetch(ref + (at.y + (i >> 1)) * PYR_W2, at.x + 4 * (i & 1));
+        for (int i = li; i < WIN_LEN; i += int(LOCAL_X))
+            s_win[i] = fetch(oth + (at.y + i / WIN_WORDS - RANGE) * PYR_W2,
+                             at.x + 4 * (i % WIN_WORDS) - RANGE);
     }
     if (li == 0)
         s_best = 0xFFFFFFFFu;
@@ -46,10 +57,16 @@ void main()
         uint best = 0xFFFFFFFFu;
         for (int c = li; c < SIDE * SIDE; c += int(LOCAL_X)) {
             int   dx = c % SIDE, dy = c / SIDE;
+            uint  o  = uint(dx & 3) * 8u;
             float s  = float(abs(dx - RANGE) + abs(dy - RANGE)) * (0.2 / 255.0);
-            for (int j = 0; j < N; ++j)
-                for (int i = 0; i < N; ++i)
-                    s += abs(s_ref[j * N + i] - s_win[(dy + j) * WIN + dx + i]);
+            [[unroll]] for (int j = 0; j < N; ++j) {
+                int  w = (dy + j) * WIN_WORDS + (dx >> 2);
+                uint m = s_win[w + 1];
+                vec4 a = unpackUnorm4x8(s_ref[2 * j]) - unpackUnorm4x8(fourAt(s_win[w], m, o));
+                uint l = s_win[w + 2];
+                vec4 b = unpackUnorm4x8(s_ref[2 * j + 1]) - unpackUnorm4x8(fourAt(m, l, o));
+                s += dot(abs(a) + abs(b), vec4(1.0));
+            }
             best = min(best, (uint(min(s, 63.0) * 65536.0) << 10) | uint(c));
         }
         atomicMin(s_best, best);

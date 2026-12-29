@@ -28,7 +28,7 @@ layout(constant_id = 38) const int   BLOCKS_X   = 1;
 layout(constant_id = 39) const int   BLOCKS_Y   = 1;
 layout(constant_id = 40) const int   EST_ROWS   = 1;
 layout(constant_id = 41) const int   MOTION     = 0;
-layout(constant_id = 42) const int   PYR_W1     = 1;
+layout(constant_id = 42) const int   PYR_W1     = 1;    // words, 4 samples each
 layout(constant_id = 43) const int   PYR_W2     = 1;
 layout(constant_id = 44) const int   PYR_OFF2   = 0;
 layout(constant_id = 45) const int   PYR_SLOT   = 1;
@@ -37,6 +37,8 @@ layout(constant_id = 47) const int   CELL       = 3;
 layout(constant_id = 48) const int   RANGE      = 2;
 layout(constant_id = 49) const float MARGIN     = 0.0;  // mean difference that motion must gain
 layout(constant_id = 50) const float D_FLOOR    = 0.0;  // patch distance that noise alone causes
+
+layout(constant_id = 51) const float PYR_BIAS   = 0.0;  // makes signed samples positive
 
 layout(push_constant) uniform Push {
     int slotBase;       // ring slot of time index 0
@@ -81,6 +83,29 @@ int guiWord(int slot, int x, int y) { return slot * GUI_SLOT + y * GUI_STRIDE + 
     decodeAt(BUF[C].v[srcWord((SLOT), (X), (Y))], (X), SMP_FLOAT, SMP_BITS, SMP_MAXVAL)
 #define GUI_GET(BUF, C, SLOT, X, Y) \
     decodeAt(BUF[C].v[guiWord((SLOT), (X), (Y))], (X), GUI_FLOAT, GUI_BITS, GUI_MAX)
+
+// Defines vec4 NAME(c, row, x), four neighbouring samples from pixel x of the
+// row that starts at word "row"; much cheaper than decoding them one by one.
+#define DEFINE_QUAD(NAME, BUF, SHIFT, FLT, MAXVAL)                                      \
+vec4 NAME(int c, int row, int x)                                                        \
+{                                                                                       \
+    int  i = row + (x >> SHIFT);                                                        \
+    uint a = BUF[c].v[i];                                                               \
+    uint b = BUF[c].v[i + 1];                                                           \
+    if (SHIFT == 2) {                                                                   \
+        uint o = uint(x & 3) * 8u;                                                      \
+        return unpackUnorm4x8((o == 0u) ? a : ((a >> o) | (b << (32u - o))));           \
+    }                                                                                   \
+    uint d = BUF[c].v[i + 2];                                                           \
+    if (SHIFT == 0)                                                                     \
+        return uintBitsToFloat(uvec4(a, b, d, BUF[c].v[i + 3]));                        \
+    if ((x & 1) != 0) {                                                                 \
+        a = (a >> 16) | (b << 16);                                                      \
+        b = (b >> 16) | (d << 16);                                                      \
+    }                                                                                   \
+    return (FLT == 2) ? vec4(unpackHalf2x16(a), unpackHalf2x16(b))                      \
+                      : vec4(unpackUnorm2x16(a), unpackUnorm2x16(b)) * (65535.0 / MAXVAL); \
+}
 
 int  packVector(ivec2 v) { return (v.x & 0xFFFF) | (v.y << 16); }
 ivec2 unpackVector(int p) { return ivec2(bitfieldExtract(p, 0, 16), p >> 16); }
