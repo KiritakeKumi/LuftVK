@@ -116,8 +116,12 @@ void main()
                     int dy = w - j;
                     if (dy >= 0 && dy < SIDE)
                         [[unroll]] for (int dx = 0; dx < SIDE; ++dx) {
-                            vec3 e = vec3(line[dx], line[dx + 1], line[dx + 2]) - ref[j];
-                            ssd[max(dy, 0) * SIDE + dx] += dot(e, e);
+                            // As scalars: the Adreno compiler gets a dot product of
+                            // vectors wrong here when there are several channels.
+                            float e0 = line[dx] - ref[j].x;
+                            float e1 = line[dx + 1] - ref[j].y;
+                            float e2 = line[dx + 2] - ref[j].z;
+                            ssd[max(dy, 0) * SIDE + dx] += e0 * e0 + e1 * e1 + e2 * e2;
                         }
                 }
             }
