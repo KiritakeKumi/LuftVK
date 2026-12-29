@@ -27,6 +27,12 @@ constexpr uint32_t kSearchLocal = 64;
 constexpr int kHalfRange = 2;       // refinement of the motion at half and full size
 constexpr int kFullRange = 2;
 
+// What one submission may hold: samples to load, blocks to find the motion of,
+// and channels times candidates of all its patches.
+constexpr int64_t kLoadWork   = 32ll << 20;
+constexpr int     kMotionWork = 100000;
+constexpr int64_t kGroupWork  = 16ll << 20;
+
 uint32_t ceilDiv(int64_t a, int64_t b) { return (uint32_t)((a + b - 1) / b); }
 
 }
@@ -39,8 +45,6 @@ struct PnlmEngine::Spec {
     int32_t  bits = 8, isFloat = 0;
     float    maxVal = 255.0f;
     int32_t  pad = 0, srcStride = 1, srcSlot = 1;
-    int32_t  guiStride = 1, guiSlot = 1, guiBits = 8, guiFloat = 0;
-    float    guiMax = 255.0f;
     int32_t  slots = 1, searchA = 2, matches = kMatches, idBits = 9;
     float    wSub = 0.0f, wInv = 1.0f, vInv = 1.0f;
     int32_t  patchesX = 1, patchesY = 1, blocksX = 1, blocksY = 1, estRows = 1;
@@ -152,10 +156,10 @@ bool PnlmEngine::init(std::string &err)
     // submission short.
     const int64_t side     = 2 * p_.a + 1;
     const int64_t rowWork  = (int64_t)blocksX_ * kBlockSide * kBlockSide * slots_ * side * side * channels_;
-    bandBlocks_ = (int)std::min<int64_t>(blocksY_, std::max<int64_t>(1, (16ll << 20) / rowWork));
+    bandBlocks_ = (int)std::min<int64_t>(blocksY_, std::max<int64_t>(1, kGroupWork / rowWork));
     estRows_    = std::min(patchesY_, (bandBlocks_ + 1) * kBlockSide);
 
-    const uint32_t kMaxSetDescriptors = 9;
+    const uint32_t kMaxSetDescriptors = 7;
     if (caps.maxPerStageStorageBuffers < kMaxSetDescriptors) {
         err = std::string("device '") + caps.deviceName + "' offers too few storage buffers per stage";
         return false;
@@ -225,10 +229,8 @@ bool PnlmEngine::createPrograms(std::string &err)
         LUFTVK_SPEC(5, channels),    LUFTVK_SPEC(11, rowWords),
         LUFTVK_SPEC(12, bits),       LUFTVK_SPEC(13, isFloat),   LUFTVK_SPEC(14, maxVal),
         LUFTVK_SPEC(20, pad),        LUFTVK_SPEC(21, srcStride), LUFTVK_SPEC(22, srcSlot),
-        LUFTVK_SPEC(23, guiStride),  LUFTVK_SPEC(24, guiSlot),   LUFTVK_SPEC(25, guiBits),
-        LUFTVK_SPEC(26, guiFloat),   LUFTVK_SPEC(27, guiMax),    LUFTVK_SPEC(28, slots),
-        LUFTVK_SPEC(29, searchA),    LUFTVK_SPEC(31, matches),   LUFTVK_SPEC(32, idBits),
-            LUFTVK_SPEC(33, wSub),      LUFTVK_SPEC(34, wInv),
+        LUFTVK_SPEC(28, slots),      LUFTVK_SPEC(29, searchA),   LUFTVK_SPEC(31, matches),
+        LUFTVK_SPEC(32, idBits),     LUFTVK_SPEC(33, wSub),      LUFTVK_SPEC(34, wInv),
         LUFTVK_SPEC(35, vInv),       LUFTVK_SPEC(36, patchesX),  LUFTVK_SPEC(37, patchesY),
         LUFTVK_SPEC(38, blocksX),    LUFTVK_SPEC(39, blocksY),   LUFTVK_SPEC(40, estRows),
         LUFTVK_SPEC(41, motion),     LUFTVK_SPEC(42, pyrW1),     LUFTVK_SPEC(43, pyrW2),
@@ -253,11 +255,6 @@ bool PnlmEngine::createPrograms(std::string &err)
     base.pad       = pad_;
     base.srcStride = strideWords_;
     base.srcSlot   = slotWords_;
-    base.guiStride = strideWords_;
-    base.guiSlot   = slotWords_;
-    base.guiBits   = base.bits;
-    base.guiFloat  = base.isFloat;
-    base.guiMax    = base.maxVal;
     base.slots     = slots_;
     base.searchA   = p_.a;
     const int area = (2 * p_.a + 1) * (2 * p_.a + 1);
@@ -301,7 +298,7 @@ bool PnlmEngine::createPrograms(std::string &err)
     Spec group = base;
     group.localX = groupLocal_;
     if (!make(pnlm_load_spv, pnlm_load_spv_size, {3, 3}, base, "pnlm_load.comp", progLoad_) ||
-        !make(pnlm_group_spv, pnlm_group_spv_size, {3, 3, 1, 1}, group, "pnlm_group.comp", progGroup_) ||
+        !make(pnlm_group_spv, pnlm_group_spv_size, {3, 1, 1}, group, "pnlm_group.comp", progGroup_) ||
         !make(pnlm_merge_spv, pnlm_merge_spv_size, {3, 1, 3}, base, "pnlm_merge.comp", progMerge_))
         return false;
     if (!p_.mc)
@@ -332,7 +329,7 @@ bool PnlmEngine::createDescriptors(std::string &err)
     const Binding pyr{ &pyr_, false }, vec{ &vec_, false }, est{ &est_, false };
     std::vector<Set> sets = {
         { &progLoad_,  &dsLoad_,  { raw, src } },
-        { &progGroup_, &dsGroup_, { src, src, vec, est } },
+        { &progGroup_, &dsGroup_, { src, vec, est } },
         { &progMerge_, &dsMerge_, { src, est, out } },
     };
     if (p_.mc) {
@@ -434,16 +431,30 @@ bool PnlmEngine::record(const PnlmJob &job, const std::vector<int> &fresh, std::
     VkCommandBuffer cmd = nextCommandBuffer(err);
     if (!cmd)
         return false;
-    if (!fresh.empty()) {
-        for (int f : fresh) {
-            push.slot  = f % slots_;
-            push.level = push.slot;
+    // Work goes out in several submissions, for a slow GPU to finish each in a
+    // fraction of a second.
+    auto split = [&]() {
+        if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+            err = "vkEndCommandBuffer failed";
+            return false;
+        }
+        cmd = nextCommandBuffer(err);
+        return cmd != VK_NULL_HANDLE;
+    };
+
+    const size_t loads = (size_t)std::max<int64_t>(1, kLoadWork / ((int64_t)p_.width * p_.height * channels_));
+    for (size_t i = 0; i < fresh.size(); i += loads) {
+        if (i > 0 && !split())
+            return false;
+        const size_t end = std::min(fresh.size(), i + loads);
+        for (size_t k = i; k < end; ++k) {
+            push.slot = fresh[k] % slots_;
             dispatch(cmd, progLoad_, dsLoad_, push, ceilDiv(strideWords_, kPlaneX), ceilDiv(padHeight_, kPlaneY));
         }
         computeBarrier(*ctx_, cmd);
         for (int level = 1; p_.mc && level <= 2; ++level) {
-            for (int f : fresh) {
-                push.slot  = f % slots_;
+            for (size_t k = i; k < end; ++k) {
+                push.slot  = fresh[k] % slots_;
                 push.level = level;
                 dispatch(cmd, progDown_, dsDown_, push, ceilDiv(level == 1 ? pyrW1_ : pyrW2_, kPlaneX),
                          ceilDiv(level == 1 ? pyrH1_ : pyrH2_, kPlaneY));
@@ -454,23 +465,25 @@ bool PnlmEngine::record(const PnlmJob &job, const std::vector<int> &fresh, std::
 
     const uint32_t groupsX = ceilDiv(blocksX_, groupLocal_ / 64);
     if (p_.mc && push.tLast > push.tFirst) {
-        const uint32_t frames = (uint32_t)(push.tLast - push.tFirst + 1);
-        dispatch(cmd, progSearch_, dsSearch_, push, (uint32_t)blocksX_, (uint32_t)blocksY_, frames);
-        computeBarrier(*ctx_, cmd);
-        dispatch(cmd, progHalf_, dsHalf_, push, groupsX, (uint32_t)blocksY_, frames);
-        computeBarrier(*ctx_, cmd);
-        dispatch(cmd, progFull_, dsFull_, push, groupsX, (uint32_t)blocksY_, frames);
-        computeBarrier(*ctx_, cmd);
+        const int atOnce = std::max(1, kMotionWork / (blocksX_ * blocksY_));
+        Push part = push;
+        for (; part.tFirst <= push.tLast; part.tFirst += atOnce) {
+            if (part.tFirst > push.tFirst && !split())
+                return false;
+            const uint32_t frames = (uint32_t)std::min(atOnce, push.tLast - part.tFirst + 1);
+            dispatch(cmd, progSearch_, dsSearch_, part, (uint32_t)blocksX_, (uint32_t)blocksY_, frames);
+            computeBarrier(*ctx_, cmd);
+            dispatch(cmd, progHalf_, dsHalf_, part, groupsX, (uint32_t)blocksY_, frames);
+            computeBarrier(*ctx_, cmd);
+            dispatch(cmd, progFull_, dsFull_, part, groupsX, (uint32_t)blocksY_, frames);
+            computeBarrier(*ctx_, cmd);
+        }
     }
 
     int doneY = 0;
     for (int b = 0; b < blocksY_; b += bandBlocks_) {
-        if (b > 0) {
-            if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) { err = "vkEndCommandBuffer failed"; return false; }
-            cmd = nextCommandBuffer(err);
-            if (!cmd)
-                return false;
-        }
+        if (b > 0 && !split())
+            return false;
         const int rows = std::min(bandBlocks_, blocksY_ - b);
         push.row0 = b;
         dispatch(cmd, progGroup_, dsGroup_, push, groupsX, (uint32_t)rows);

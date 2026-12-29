@@ -26,7 +26,7 @@ void main()
 
     int per     = 1 << SRC_SHIFT;
     int bits    = 32 / per;
-    int rowBase = pc.level * ROW_WORDS * VI_DIM_Y + mirror(y - PAD, VI_DIM_Y) * ROW_WORDS;
+    int rowBase = pc.slot * ROW_WORDS * VI_DIM_Y + mirror(y - PAD, VI_DIM_Y) * ROW_WORDS;
     int dst     = pc.slot * SRC_SLOT + y * SRC_STRIDE + wx;
 
     for (int c = 0; c < NLM_CHANNELS; ++c) {

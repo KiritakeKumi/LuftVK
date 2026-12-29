@@ -10,13 +10,10 @@
 
 layout(local_size_x_id = 0) in;
 
-layout(std430, set = 0, binding = 0) readonly  buffer GuiBuf { uint  v[]; } gui[3];
-layout(std430, set = 0, binding = 1) readonly  buffer SrcBuf { uint  v[]; } src[3];
-layout(std430, set = 0, binding = 2) readonly  buffer VecBuf { int   v[]; } vec;
-layout(std430, set = 0, binding = 3) writeonly buffer EstBuf { uint  v[]; } est;
+layout(std430, set = 0, binding = 0) readonly  buffer SrcBuf { uint  v[]; } src[3];
+layout(std430, set = 0, binding = 1) readonly  buffer VecBuf { int   v[]; } vec;
+layout(std430, set = 0, binding = 2) writeonly buffer EstBuf { uint  v[]; } est;
 
-DEFINE_NEXT(guiNext, gui, GUI_SHIFT, GUI_FLOAT, GUI_MAX)
-DEFINE_QUAD(guiQuad, guiNext, gui, GUI_SHIFT)
 DEFINE_NEXT(srcNext, src, SRC_SHIFT, SMP_FLOAT, SMP_MAXVAL)
 DEFINE_QUAD(srcQuad, srcNext, src, SRC_SHIFT)
 
@@ -30,9 +27,9 @@ shared float s_cell[1024];
 
 // Distances below what noise causes say nothing about the picture, and picking
 // the smallest of them would pick similar noise. They count as equal, and the
-// rank decides: candidates are numbered in pairs that lie opposite each other in space and
-// time, which are ranked by a permutation that differs between the patches
-// that overlap, so that these average different samples.
+// rank decides: candidates are numbered in pairs that lie opposite each other
+// in space and time, which are ranked by a permutation that differs between
+// the patches that overlap, so that these average different samples.
 const int CENTRE    = SLOTS * AREA / 2;
 const int PAIR_BITS = ID_BITS - 1;
 const int PAIR_MASK = (1 << PAIR_BITS) - 1;
@@ -80,8 +77,8 @@ void main()
     ivec2 lo = min(ivec2(0), pos);
     ivec2 hi = max(ivec2(VI_DIM_X, VI_DIM_Y) - PATCH, pos);
 
-    int   centre = slotOf(pc.tCenter);
-    int  shift = ((px & 1) + 2 * (py & 1)) << (PAIR_BITS - 2);
+    int  centre = slotOf(pc.tCenter);
+    int  shift  = ((px & 1) + 2 * (py & 1)) << (PAIR_BITS - 2);
     uint keys[16];              // sorted; the last one is not used
     [[unroll]] for (int i = 0; i < 16; ++i)
         keys[i] = NONE;
@@ -95,18 +92,18 @@ void main()
         [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c) {
             vec3 ref[3];
             [[unroll]] for (int j = 0; j < 3; ++j)
-                ref[j] = guiQuad(c, guiWord(centre, 0, at.y + j), at.x).xyz;
+                ref[j] = srcQuad(c, srcWord(centre, 0, at.y + j), at.x).xyz;
 
             // One row of the window at a time takes far fewer registers than all
             // of it; it meets every row of the cell that some candidate puts there.
             [[unroll]] for (int w = 0; w < WIN; ++w) {
                 int   x    = at.x + mv.x - SEARCH_A;
-                int   word = guiWord(slot, x, at.y + mv.y + w - SEARCH_A);
-                uint  bits = BIT_OFFSET(x, GUI_SHIFT);
-                uint  carry = gui[c].v[word];
+                int   word = srcWord(slot, x, at.y + mv.y + w - SEARCH_A);
+                uint  bits = BIT_OFFSET(x, SRC_SHIFT);
+                uint  carry = src[c].v[word];
                 float line[WIN + 3];
                 [[unroll]] for (int i = 0; i < WIN; i += 4) {
-                    vec4 q = guiNext(c, word + i / 4 * QUAD_WORDS(GUI_SHIFT), bits, carry);
+                    vec4 q = srcNext(c, word + i / 4 * QUAD_WORDS(SRC_SHIFT), bits, carry);
                     line[i]     = q.x;
                     line[i + 1] = q.y;
                     line[i + 2] = q.z;
