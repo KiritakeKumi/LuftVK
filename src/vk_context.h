@@ -36,6 +36,9 @@ struct DeviceCaps {
     uint32_t timestampValidBits             = 0;
     bool     timestampComputeAndGraphics    = false;
     bool     unifiedMemory                  = false;
+
+    // Imagination, and Moore Threads whose GPUs are built on the same cores.
+    bool isPowerVR() const { return vendorId == 0x1010 || vendorId == 0x1ed5; }
 };
 
 class VkContext {

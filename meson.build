@@ -55,7 +55,7 @@ shader_args = ['--target-env=vulkan1.3', '-O']
 shader_inc  = ['-I', meson.current_source_dir() / 'shaders']
 
 nlm_shaders = ['pack', 'distance', 'hblur', 'vblur', 'accum', 'finish', 'unpack',
-               'bwdif']
+               'tile', 'bwdif']
 shader_common = files('shaders/common.glsl', 'shaders/bwdif_kernel.glsl')
 
 nlm_spv_headers = []

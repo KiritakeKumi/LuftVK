@@ -1,7 +1,9 @@
 #include "nlm_engine.h"
 
+#include <algorithm>
 #include <cfloat>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -11,6 +13,7 @@
 #include "hblur_spv.h"
 #include "vblur_spv.h"
 #include "accum_spv.h"
+#include "tile_spv.h"
 #include "finish_spv.h"
 #include "unpack_spv.h"
 
@@ -60,6 +63,13 @@ struct SpecData {
     int32_t  bits;
     int32_t  isFloat;
     float    maxVal;
+    int32_t  tileX;
+    int32_t  tileY;
+    int32_t  dirs;
+    int32_t  perInv;
+    int32_t  run;
+    int32_t  sharedWords;
+    int32_t  hold;
 };
 
 const VkSpecializationMapEntry kSpecEntries[] = {
@@ -78,12 +88,35 @@ const VkSpecializationMapEntry kSpecEntries[] = {
     { 12, offsetof(SpecData, bits),        sizeof(int32_t)  },
     { 13, offsetof(SpecData, isFloat),     sizeof(int32_t)  },
     { 14, offsetof(SpecData, maxVal),      sizeof(float)    },
+    { 15, offsetof(SpecData, tileX),       sizeof(int32_t)  },
+    { 16, offsetof(SpecData, tileY),       sizeof(int32_t)  },
+    { 17, offsetof(SpecData, dirs),        sizeof(int32_t)  },
+    { 18, offsetof(SpecData, perInv),      sizeof(int32_t)  },
+    { 19, offsetof(SpecData, run),         sizeof(int32_t)  },
+    { 20, offsetof(SpecData, sharedWords), sizeof(int32_t)  },
+    { 21, offsetof(SpecData, hold),        sizeof(int32_t)  },
 };
 
 struct PushQ {
     int32_t qx;
     int32_t qy;
 };
+
+struct PushTile {
+    int32_t first;
+    int32_t count;
+    int32_t total;
+    int32_t a;
+    int32_t d;
+    int32_t pitch;
+    int32_t stride;
+};
+
+// How much goes into one dispatch and one submission, so that no driver takes a
+// slow GPU for a hung one. The unit is one pixel compared at one offset; an MTT
+// S30 does a billion or so per second at s = 4, and each cut costs it 5 ms at 1080p.
+constexpr uint64_t kDispatchWork = 160ull << 20;
+constexpr uint64_t kSubmitWork   = 256ull << 20;
 
 }
 
@@ -105,9 +138,6 @@ NlmEngine::~NlmEngine()
     if (fence_) ctx_->vk.vkDestroyFence(ctx_->device, fence_, nullptr);
     if (profileQueries_)
         ctx_->vk.vkDestroyQueryPool(ctx_->device, profileQueries_, nullptr);
-    if (profileCmd_)
-        ctx_->vk.vkFreeCommandBuffers(ctx_->device, ctx_->commandPool, 1, &profileCmd_);
-    if (cmd_)   ctx_->vk.vkFreeCommandBuffers(ctx_->device, ctx_->commandPool, 1, &cmd_);
     if (pool_)  ctx_->vk.vkDestroyDescriptorPool(ctx_->device, pool_, nullptr);
 
     progPack_.destroy(*ctx_);
@@ -115,6 +145,7 @@ NlmEngine::~NlmEngine()
     progHblur_.destroy(*ctx_);
     progVblur_.destroy(*ctx_);
     progAccum_.destroy(*ctx_);
+    progTile_.destroy(*ctx_);
     progFinish_.destroy(*ctx_);
     progUnpack_.destroy(*ctx_);
 
@@ -189,9 +220,18 @@ bool NlmEngine::init(std::string &err)
         return false;
     }
 
-    if (!chooseBlocks(err))   return false;
+    chooseGroups();
+    if (!chooseTile(err))     return false;
+    if (!tile_.x && !chooseBlocks(err)) return false;
+    if (!createPrograms(err)) {
+        if (!tile_.x) return false;
+        // A driver that cannot compile the fused pass still has the others.
+        progPack_.destroy(*ctx_);
+        progTile_.destroy(*ctx_);
+        tile_ = Tile{};
+        if (!chooseBlocks(err) || !createPrograms(err)) return false;
+    }
     if (!createBuffers(err))  return false;
-    if (!createPrograms(err)) return false;
     if (!createDescriptors(err)) return false;
     if (!recordCommands(err)) return false;
 
@@ -200,10 +240,107 @@ bool NlmEngine::init(std::string &err)
     info_.vendorId      = caps.vendorId;
     info_.memoryPath    = caps.unifiedMemory ? "unified (device-local host-visible)"
                                              : "host-visible (PCIe)";
-    info_.blockX        = (int)blurX_;
-    info_.blockY        = (int)blurY_;
-    info_.blockResult   = (int)blurR_;
+    info_.blockX        = tile_.x ? tile_.x : (int)blurX_;
+    info_.blockY        = tile_.x ? tile_.y : (int)blurY_;
+    info_.blockResult   = tile_.x ? tile_.x * tile_.y / tile_.invocations : (int)blurR_;
+    info_.invocations   = tile_.x ? tile_.invocations : (int)(blurX_ * blurY_);
+    info_.sharedBytes   = tile_.x ? tile_.sharedBytes(p_.s)
+                                  : (int)(blurX_ * ((blurR_ + 2) * blurY_ + 1) * 4);
+    info_.offsets       = tile_.x ? tile_.offsets : 0;
     return true;
+}
+
+// The workgroup of the passes that touch each pixel once.
+void NlmEngine::chooseGroups()
+{
+    const DeviceCaps &caps = ctx_->caps;
+    const uint32_t maxInv  = caps.isPowerVR() ? 128u : caps.maxComputeWorkGroupInvocations;
+    const uint32_t maxX    = caps.maxComputeWorkGroupSize[0];
+    const uint32_t maxY    = caps.maxComputeWorkGroupSize[1];
+
+    dstX_ = 16; dstY_ = 16;
+    while (dstX_ > 1 && dstX_ > maxX) dstX_ /= 2;
+    while (dstY_ > 1 && dstY_ > maxY) dstY_ /= 2;
+    while (dstX_ * dstY_ > maxInv && dstY_ > 1) dstY_ /= 2;
+    while (dstX_ * dstY_ > maxInv && dstX_ > 1) dstX_ /= 2;
+}
+
+bool NlmEngine::chooseTile(std::string &err)
+{
+    const DeviceCaps &caps = ctx_->caps;
+    tile_ = Tile{};
+
+    // tile.comp sees all frames of the window through one binding.
+    if (caps.maxPerStageStorageBuffers < 14 ||
+        slicePitch_ * (VkDeviceSize)slices_ > caps.maxStorageBufferRange)
+        return true;
+    // ocl_x, ocl_y and ocl_r size the workgroups of the separate passes.
+    if (p_.oclX > 0 && p_.oclY > 0 && p_.oclR > 0)
+        return true;
+
+    const int maxInv = (int)std::min(caps.maxComputeWorkGroupInvocations,
+                                     caps.maxComputeWorkGroupSize[0]);
+    int offsets = (int)std::min<uint64_t>(kDispatchWork / workPerOffset(), INT32_MAX);
+
+    // See tools/nlm_bench.cpp.
+    const char *env = std::getenv("LUFTVK_TILE");
+    int v[7]{};
+    const int given = env ? std::sscanf(env, "%d,%d,%d,%d,%d,%d,%d", &v[0], &v[1], &v[2],
+                                        &v[3], &v[4], &v[5], &v[6]) : 0;
+    if (given == 1 && v[0] == 0)
+        return true;
+    if (given == 7) {
+        tile_ = Tile{ v[0], v[1], v[2], v[3], v[5], v[4], 1 };
+        offsets = v[6];
+        if (tile_.x < 1 || tile_.y < 1 || tile_.invocations < tile_.x || tile_.invocations > maxInv ||
+            tile_.invocations % tile_.x != 0 || tile_.y % (tile_.invocations / tile_.x) != 0 ||
+            tile_.dirs < 1 || tile_.dirs > 2 ||
+            tile_.run < 0 || (tile_.run && tile_.x % tile_.run != 0)) {
+            err = "LUFTVK_TILE does not describe a tile this device can run";
+            return false;
+        }
+    } else {
+        tile_.y = 32;
+        if (caps.isPowerVR()) {
+            // Measured on an MTT S30. It runs 128 invocations as one task, two
+            // or four of them share the cost of a tile's apron, and workgroup
+            // memory gets slow past 4 KiB: this stays below for s <= 4.
+            tile_.x = p_.s <= 4 ? 8 : 16;
+            tile_.invocations = 32 * tile_.x;
+        } else {
+            tile_.x = 16;
+            tile_.invocations = 256;
+        }
+        while (tile_.invocations > maxInv)
+            tile_.invocations /= 2;
+        // Adreno reads twice rather than run short of registers.
+        tile_.hold = caps.vendorId != 0x5143;
+    }
+    if (tile_.sharedBytes(p_.s) > (int)caps.maxComputeSharedMemorySize) {
+        tile_ = Tile{};
+        return true;
+    }
+
+    if (tile_.run == 0) {
+        // The longest run is not always the best: fewer runs than invocations idle.
+        auto reads = [&](int run) {
+            const int runs = tile_.x * (tile_.y + 2 * p_.s) / run;
+            return (runs + tile_.invocations - 1) / tile_.invocations * (run + 2 * p_.s);
+        };
+        tile_.run = 1;
+        for (int run = 2; tile_.hold && run <= 8 && tile_.x % run == 0; run *= 2)
+            if (reads(run) < reads(tile_.run))
+                tile_.run = run;
+    }
+
+    const int side = 2 * p_.a + 1;
+    tile_.offsets = std::max(1, std::min(offsets, p_.d * side * side + side * side / 2));
+    return true;
+}
+
+uint64_t NlmEngine::workPerOffset() const
+{
+    return (uint64_t)p_.width * (uint64_t)p_.height * (uint64_t)(channels_ + 1) / 2;
 }
 
 bool NlmEngine::chooseBlocks(std::string &err)
@@ -213,12 +350,6 @@ bool NlmEngine::chooseBlocks(std::string &err)
     const uint32_t maxX    = caps.maxComputeWorkGroupSize[0];
     const uint32_t maxY    = caps.maxComputeWorkGroupSize[1];
     const uint32_t sU      = (uint32_t)p_.s;
-
-    dstX_ = 16; dstY_ = 16;
-    while (dstX_ > 1 && dstX_ > maxX) dstX_ /= 2;
-    while (dstY_ > 1 && dstY_ > maxY) dstY_ /= 2;
-    while (dstX_ * dstY_ > maxInv && dstY_ > 1) dstY_ /= 2;
-    while (dstX_ * dstY_ > maxInv && dstX_ > 1) dstX_ /= 2;
 
     if (p_.oclX > 0 && p_.oclY > 0 && p_.oclR > 0) {
         blurX_ = (uint32_t)p_.oclX;
@@ -282,10 +413,12 @@ bool NlmEngine::createBuffers(std::string &err)
         if (!createBuffer(*ctx_, rawPlaneBytes_, BufferKind::HostRead, false, out_[c], err))
             return false;
     }
-    if (!createBuffer(*ctx_, slicePitch_ * (VkDeviceSize)slices_, BufferKind::DeviceOnly, false, u4a_, err))
-        return false;
-    if (!createBuffer(*ctx_, slicePitch_ * (VkDeviceSize)slices_, BufferKind::DeviceOnly, false, u4b_, err))
-        return false;
+    if (!tile_.x) {
+        if (!createBuffer(*ctx_, slicePitch_ * (VkDeviceSize)slices_, BufferKind::DeviceOnly, false, u4a_, err))
+            return false;
+        if (!createBuffer(*ctx_, slicePitch_ * (VkDeviceSize)slices_, BufferKind::DeviceOnly, false, u4b_, err))
+            return false;
+    }
     if (!createBuffer(*ctx_, planeBytes_, BufferKind::DeviceOnly, true, u2w_, err)) return false;
     if (!createBuffer(*ctx_, planeBytes_, BufferKind::DeviceOnly, true, u5_,  err)) return false;
     return true;
@@ -327,14 +460,31 @@ bool NlmEngine::createPrograms(std::string &err)
 
     if (!createComputeProgram(*ctx_, pack_spv, pack_spv_size, {3, 3}, 0,
                               &specDst, "pack.comp", progPack_, err)) return false;
-    if (!createComputeProgram(*ctx_, distance_spv, distance_spv_size, {3, 3, 1}, pushSize,
-                              &specDst, "distance.comp", progDist_, err)) return false;
-    if (!createComputeProgram(*ctx_, hblur_spv, hblur_spv_size, {1, 1}, 0,
-                              &specBlur, "hblur.comp", progHblur_, err)) return false;
-    if (!createComputeProgram(*ctx_, vblur_spv, vblur_spv_size, {1, 1}, 0,
-                              &specBlur, "vblur.comp", progVblur_, err)) return false;
-    if (!createComputeProgram(*ctx_, accum_spv, accum_spv_size, {3, 3, 1, 1, 3, 1, 1}, pushSize,
-                              &specDst, "accum.comp", progAccum_, err)) return false;
+    if (tile_.x) {
+        SpecData tile = base;
+        tile.localX = (uint32_t)tile_.invocations;
+        tile.tileX  = tile_.x;
+        tile.tileY  = tile_.y;
+        tile.dirs   = tile_.dirs;
+        tile.run    = tile_.run;
+        tile.hold   = tile_.hold;
+        tile.sharedWords = tile_.sharedBytes(p_.s) / 4;
+        tile.perInv = tile_.x * tile_.y / tile_.invocations;
+        VkSpecializationInfo specTile = specDst;
+        specTile.pData = &tile;
+        if (!createComputeProgram(*ctx_, tile_spv, tile_spv_size, {3, 3, 3, 1, 1, 3},
+                                  (uint32_t)sizeof(PushTile), &specTile, "tile.comp",
+                                  progTile_, err)) return false;
+    } else {
+        if (!createComputeProgram(*ctx_, distance_spv, distance_spv_size, {3, 3, 1}, pushSize,
+                                  &specDst, "distance.comp", progDist_, err)) return false;
+        if (!createComputeProgram(*ctx_, hblur_spv, hblur_spv_size, {1, 1}, 0,
+                                  &specBlur, "hblur.comp", progHblur_, err)) return false;
+        if (!createComputeProgram(*ctx_, vblur_spv, vblur_spv_size, {1, 1}, 0,
+                                  &specBlur, "vblur.comp", progVblur_, err)) return false;
+        if (!createComputeProgram(*ctx_, accum_spv, accum_spv_size, {3, 3, 1, 1, 3, 1, 1}, pushSize,
+                                  &specDst, "accum.comp", progAccum_, err)) return false;
+    }
     if (!createComputeProgram(*ctx_, finish_spv, finish_spv_size, {3, 3, 1, 1, 3}, 0,
                               &specDst, "finish.comp", progFinish_, err)) return false;
     if (!createComputeProgram(*ctx_, unpack_spv, unpack_spv_size, {3, 3}, 0,
@@ -347,16 +497,18 @@ bool NlmEngine::createDescriptors(std::string &err)
     const int d = p_.d;
 
     const uint32_t packSets  = (uint32_t)slices_ * (p_.hasRef ? 2u : 1u);
-    const uint32_t distSets  = (uint32_t)(d + 1) + (uint32_t)d;
-    const uint32_t blurSets  = (uint32_t)(d + 1) * 2;
-    const uint32_t accumSets = (uint32_t)(d + 1);
-    const uint32_t totalSets = packSets + distSets + blurSets + accumSets + 2;
+    const uint32_t tileSets  = tile_.x ? 1u : 0u;
+    const uint32_t distSets  = tile_.x ? 0u : (uint32_t)(d + 1) + (uint32_t)d;
+    const uint32_t blurSets  = tile_.x ? 0u : (uint32_t)(d + 1);
+    const uint32_t accumSets = tile_.x ? 0u : (uint32_t)(d + 1);
+    const uint32_t totalSets = packSets + tileSets + distSets + 2 * blurSets + accumSets + 2;
 
     const uint32_t totalDescriptors =
         packSets  * progPack_.descriptorCount  +
         distSets  * progDist_.descriptorCount  +
-        (uint32_t)(d + 1) * progHblur_.descriptorCount +
-        (uint32_t)(d + 1) * progVblur_.descriptorCount +
+        tileSets  * progTile_.descriptorCount  +
+        blurSets  * progHblur_.descriptorCount +
+        blurSets  * progVblur_.descriptorCount +
         accumSets * progAccum_.descriptorCount +
         progFinish_.descriptorCount + progUnpack_.descriptorCount;
 
@@ -423,47 +575,58 @@ bool NlmEngine::createDescriptors(std::string &err)
         }
     }
 
-    dsDistA_.assign(d + 1, VK_NULL_HANDLE);
-    dsDistB_.assign(d + 1, VK_NULL_HANDLE);
-    for (int k = -d; k <= 0; ++k) {
-        const int kk = k + d;
-        if (!alloc(progDist_.setLayout, dsDistA_[kk])) return false;
-        writeDescriptor(*ctx_, dsDistA_[kk], 0, u1Ranges(u1ref, slicePitch_ * d, planeBytes_));
-        writeDescriptor(*ctx_, dsDistA_[kk], 1, u1Ranges(u1ref, slicePitch_ * (d + k), planeBytes_));
-        writeDescriptor(*ctx_, dsDistA_[kk], 2, one(u4a_, slicePitch_ * d, planeBytes_));
+    if (tile_.x) {
+        const VkDeviceSize window = slicePitch_ * (VkDeviceSize)slices_;
+        if (!alloc(progTile_.setLayout, dsTile_)) return false;
+        writeDescriptor(*ctx_, dsTile_, 0, u1Ranges(u1ref, 0, window));
+        writeDescriptor(*ctx_, dsTile_, 1, u1Ranges(u1s_, 0, window));
+        writeDescriptor(*ctx_, dsTile_, 2, chanRanges(u2_, 0, planeBytes_));
+        writeDescriptor(*ctx_, dsTile_, 3, one(u2w_, 0, planeBytes_));
+        writeDescriptor(*ctx_, dsTile_, 4, one(u5_,  0, planeBytes_));
+        writeDescriptor(*ctx_, dsTile_, 5, chanRanges(uz_, 0, planeBytes_));
+    } else {
+        dsDistA_.assign(d + 1, VK_NULL_HANDLE);
+        dsDistB_.assign(d + 1, VK_NULL_HANDLE);
+        for (int k = -d; k <= 0; ++k) {
+            const int kk = k + d;
+            if (!alloc(progDist_.setLayout, dsDistA_[kk])) return false;
+            writeDescriptor(*ctx_, dsDistA_[kk], 0, u1Ranges(u1ref, slicePitch_ * d, planeBytes_));
+            writeDescriptor(*ctx_, dsDistA_[kk], 1, u1Ranges(u1ref, slicePitch_ * (d + k), planeBytes_));
+            writeDescriptor(*ctx_, dsDistA_[kk], 2, one(u4a_, slicePitch_ * d, planeBytes_));
 
-        if (k != 0) {
-            if (!alloc(progDist_.setLayout, dsDistB_[kk])) return false;
-            writeDescriptor(*ctx_, dsDistB_[kk], 0, u1Ranges(u1ref, slicePitch_ * (d - k), planeBytes_));
-            writeDescriptor(*ctx_, dsDistB_[kk], 1, u1Ranges(u1ref, slicePitch_ * d, planeBytes_));
-            writeDescriptor(*ctx_, dsDistB_[kk], 2, one(u4a_, slicePitch_ * (d - k), planeBytes_));
+            if (k != 0) {
+                if (!alloc(progDist_.setLayout, dsDistB_[kk])) return false;
+                writeDescriptor(*ctx_, dsDistB_[kk], 0, u1Ranges(u1ref, slicePitch_ * (d - k), planeBytes_));
+                writeDescriptor(*ctx_, dsDistB_[kk], 1, u1Ranges(u1ref, slicePitch_ * d, planeBytes_));
+                writeDescriptor(*ctx_, dsDistB_[kk], 2, one(u4a_, slicePitch_ * (d - k), planeBytes_));
+            }
         }
-    }
 
-    dsHblur_.resize(d + 1);
-    dsVblur_.resize(d + 1);
-    for (int t = d; t <= 2 * d; ++t) {
-        const int idx = t - d;
-        if (!alloc(progHblur_.setLayout, dsHblur_[idx])) return false;
-        writeDescriptor(*ctx_, dsHblur_[idx], 0, one(u4a_, slicePitch_ * t, planeBytes_));
-        writeDescriptor(*ctx_, dsHblur_[idx], 1, one(u4b_, slicePitch_ * t, planeBytes_));
+        dsHblur_.resize(d + 1);
+        dsVblur_.resize(d + 1);
+        for (int t = d; t <= 2 * d; ++t) {
+            const int idx = t - d;
+            if (!alloc(progHblur_.setLayout, dsHblur_[idx])) return false;
+            writeDescriptor(*ctx_, dsHblur_[idx], 0, one(u4a_, slicePitch_ * t, planeBytes_));
+            writeDescriptor(*ctx_, dsHblur_[idx], 1, one(u4b_, slicePitch_ * t, planeBytes_));
 
-        if (!alloc(progVblur_.setLayout, dsVblur_[idx])) return false;
-        writeDescriptor(*ctx_, dsVblur_[idx], 0, one(u4b_, slicePitch_ * t, planeBytes_));
-        writeDescriptor(*ctx_, dsVblur_[idx], 1, one(u4a_, slicePitch_ * t, planeBytes_));
-    }
+            if (!alloc(progVblur_.setLayout, dsVblur_[idx])) return false;
+            writeDescriptor(*ctx_, dsVblur_[idx], 0, one(u4b_, slicePitch_ * t, planeBytes_));
+            writeDescriptor(*ctx_, dsVblur_[idx], 1, one(u4a_, slicePitch_ * t, planeBytes_));
+        }
 
-    dsAccum_.assign(d + 1, VK_NULL_HANDLE);
-    for (int k = -d; k <= 0; ++k) {
-        const int kk = k + d;
-        if (!alloc(progAccum_.setLayout, dsAccum_[kk])) return false;
-        writeDescriptor(*ctx_, dsAccum_[kk], 0, u1Ranges(u1s_, slicePitch_ * (d + k), planeBytes_));
-        writeDescriptor(*ctx_, dsAccum_[kk], 1, u1Ranges(u1s_, slicePitch_ * (d - k), planeBytes_));
-        writeDescriptor(*ctx_, dsAccum_[kk], 2, one(u4a_, slicePitch_ * d, planeBytes_));
-        writeDescriptor(*ctx_, dsAccum_[kk], 3, one(u4a_, slicePitch_ * (d - k), planeBytes_));
-        writeDescriptor(*ctx_, dsAccum_[kk], 4, chanRanges(u2_, 0, planeBytes_));
-        writeDescriptor(*ctx_, dsAccum_[kk], 5, one(u2w_, 0, planeBytes_));
-        writeDescriptor(*ctx_, dsAccum_[kk], 6, one(u5_,  0, planeBytes_));
+        dsAccum_.assign(d + 1, VK_NULL_HANDLE);
+        for (int k = -d; k <= 0; ++k) {
+            const int kk = k + d;
+            if (!alloc(progAccum_.setLayout, dsAccum_[kk])) return false;
+            writeDescriptor(*ctx_, dsAccum_[kk], 0, u1Ranges(u1s_, slicePitch_ * (d + k), planeBytes_));
+            writeDescriptor(*ctx_, dsAccum_[kk], 1, u1Ranges(u1s_, slicePitch_ * (d - k), planeBytes_));
+            writeDescriptor(*ctx_, dsAccum_[kk], 2, one(u4a_, slicePitch_ * d, planeBytes_));
+            writeDescriptor(*ctx_, dsAccum_[kk], 3, one(u4a_, slicePitch_ * (d - k), planeBytes_));
+            writeDescriptor(*ctx_, dsAccum_[kk], 4, chanRanges(u2_, 0, planeBytes_));
+            writeDescriptor(*ctx_, dsAccum_[kk], 5, one(u2w_, 0, planeBytes_));
+            writeDescriptor(*ctx_, dsAccum_[kk], 6, one(u5_,  0, planeBytes_));
+        }
     }
 
     if (!alloc(progFinish_.setLayout, dsFinish_)) return false;
@@ -481,16 +644,6 @@ bool NlmEngine::createDescriptors(std::string &err)
 
 bool NlmEngine::recordCommands(std::string &err)
 {
-    VkCommandBufferAllocateInfo cbAI{};
-    cbAI.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbAI.commandPool        = ctx_->commandPool;
-    cbAI.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbAI.commandBufferCount = 1;
-    if (ctx_->vk.vkAllocateCommandBuffers(ctx_->device, &cbAI, &cmd_) != VK_SUCCESS) {
-        err = "vkAllocateCommandBuffers failed";
-        return false;
-    }
-
     VkFenceCreateInfo fCI{};
     fCI.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (ctx_->vk.vkCreateFence(ctx_->device, &fCI, nullptr, &fence_) != VK_SUCCESS) {
@@ -499,9 +652,10 @@ bool NlmEngine::recordCommands(std::string &err)
     }
 
     int dispatches = 0;
-    if (!recordWorkload(cmd_, false, dispatches, err))
+    if (!recordWorkload(cmds_, false, dispatches, err))
         return false;
-    info_.dispatches = dispatches;
+    info_.dispatches  = dispatches;
+    info_.submissions = (int)cmds_.size();
 
     const bool gpuTimestamps = profileEnabled_ && ctx_->caps.timestampValidBits != 0 &&
                                ctx_->caps.timestampPeriod > 0.0f;
@@ -516,13 +670,9 @@ bool NlmEngine::recordCommands(std::string &err)
         err = "vkCreateQueryPool failed for LUFTVK_PROFILE";
         return false;
     }
-    if (ctx_->vk.vkAllocateCommandBuffers(ctx_->device, &cbAI, &profileCmd_) != VK_SUCCESS) {
-        err = "vkAllocateCommandBuffers failed for LUFTVK_PROFILE";
-        return false;
-    }
 
     int profiledDispatches = 0;
-    if (!recordWorkload(profileCmd_, true, profiledDispatches, err))
+    if (!recordWorkload(profileCmds_, true, profiledDispatches, err))
         return false;
     if (profiledDispatches != dispatches) {
         err = "internal profiling command buffer does not match normal workload";
@@ -531,16 +681,52 @@ bool NlmEngine::recordCommands(std::string &err)
     return true;
 }
 
-bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
+bool NlmEngine::recordWorkload(std::vector<VkCommandBuffer> &cmds, bool withTimestamps,
                                int &dispatches, std::string &err)
 {
     auto &vk = ctx_->vk;
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    if (vk.vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
-        err = "vkBeginCommandBuffer failed";
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    auto begin = [&]() -> bool {
+        VkCommandBufferAllocateInfo cbAI{};
+        cbAI.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbAI.commandPool        = ctx_->commandPool;
+        cbAI.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbAI.commandBufferCount = 1;
+        if (vk.vkAllocateCommandBuffers(ctx_->device, &cbAI, &cmd) != VK_SUCCESS) {
+            err = "vkAllocateCommandBuffers failed";
+            return false;
+        }
+        cmds.push_back(cmd);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        if (vk.vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+            err = "vkBeginCommandBuffer failed";
+            return false;
+        }
+        return true;
+    };
+    auto end = [&]() -> bool {
+        if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+            err = "vkEndCommandBuffer failed";
+            return false;
+        }
+        return true;
+    };
+    // Closes the command buffer once it holds enough work. Barriers keep
+    // working across the seam: all of them go to one queue in order.
+    uint64_t pending = 0;
+    auto account = [&](uint64_t offsets) -> bool {
+        const uint64_t work = offsets * workPerOffset();
+        if (pending && pending + work > kSubmitWork) {
+            if (!end() || !begin())
+                return false;
+            pending = 0;
+        }
+        pending += work;
+        return true;
+    };
+    if (!begin())
         return false;
-    }
 
     if (withTimestamps) {
         vk.vkCmdResetQueryPool(cmd, profileQueries_, 0, 5);
@@ -549,14 +735,14 @@ bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
 
     dispatches = 0;
     auto dispatch = [&](const ComputeProgram &prog, VkDescriptorSet set,
-                        uint32_t gx, uint32_t gy, const PushQ *push,
-                        bool barrierAfter = true) {
+                        uint32_t gx, uint32_t gy, const void *push,
+                        bool barrierAfter = true, uint32_t pushBytes = sizeof(PushQ)) {
         vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prog.pipeline);
         vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                    prog.pipelineLayout, 0, 1, &set, 0, nullptr);
         if (push)
             vk.vkCmdPushConstants(cmd, prog.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
-                                  0, sizeof(PushQ), push);
+                                  0, pushBytes, push);
         vk.vkCmdDispatch(cmd, gx, gy, 1);
         if (barrierAfter)
             computeBarrier(*ctx_, cmd);
@@ -567,27 +753,29 @@ bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
     const uint32_t H = (uint32_t)p_.height;
     const uint32_t gDstX = ceilDiv(W, dstX_);
     const uint32_t gDstY = ceilDiv(H, dstY_);
+    const uint32_t gUnpX = ceilDiv((uint32_t)rowWords_, dstX_);
     const uint32_t gHrzX = ceilDiv(W, blurR_ * blurX_);
     const uint32_t gHrzY = ceilDiv(H, blurY_);
     const uint32_t gVrtX = ceilDiv(W, blurX_);
     const uint32_t gVrtY = ceilDiv(H, blurR_ * blurY_);
-    const uint32_t gUnpX = ceilDiv((uint32_t)rowWords_, dstX_);
 
-    const float epsF = FLT_EPSILON;
-    uint32_t epsBits;
-    std::memcpy(&epsBits, &epsF, sizeof(epsBits));
-    for (int c = 0; c < channels_; ++c)
-        vk.vkCmdFillBuffer(cmd, u2_[c].buffer, 0, planeBytes_, 0u);
-    vk.vkCmdFillBuffer(cmd, u2w_.buffer, 0, planeBytes_, 0u);
-    vk.vkCmdFillBuffer(cmd, u5_.buffer,  0, planeBytes_, epsBits);
+    if (!tile_.x) {
+        const float epsF = FLT_EPSILON;
+        uint32_t epsBits;
+        std::memcpy(&epsBits, &epsF, sizeof(epsBits));
+        for (int c = 0; c < channels_; ++c)
+            vk.vkCmdFillBuffer(cmd, u2_[c].buffer, 0, planeBytes_, 0u);
+        vk.vkCmdFillBuffer(cmd, u2w_.buffer, 0, planeBytes_, 0u);
+        vk.vkCmdFillBuffer(cmd, u5_.buffer,  0, planeBytes_, epsBits);
 
-    VkMemoryBarrier fillBarrier{};
-    fillBarrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    fillBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    fillBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                            0, 1, &fillBarrier, 0, nullptr, 0, nullptr);
+        VkMemoryBarrier fillBarrier{};
+        fillBarrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        fillBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        fillBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0, 1, &fillBarrier, 0, nullptr, 0, nullptr);
+    }
     if (withTimestamps)
         vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profileQueries_, 1);
 
@@ -613,13 +801,29 @@ bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
     const int spt_side = 2 * a + 1;
     const int spt_area = spt_side * spt_side;
 
-    for (int k = -d; k <= 0; ++k) {
+    if (tile_.x) {
+        const uint32_t gx = ceilDiv(W, (uint32_t)tile_.x);
+        const uint32_t gy = ceilDiv(H, (uint32_t)tile_.y);
+        // In the centre frame each pair of offsets counts once.
+        const int total = d * spt_area + spt_area / 2;
+        for (int first = 0; first < total; first += tile_.offsets) {
+            const PushTile push{ first, std::min(tile_.offsets, total - first), total,
+                                 a, d, (int32_t)(slicePitch_ / 4), p_.width };
+            if (!account((uint64_t)push.count))
+                return false;
+            dispatch(progTile_, dsTile_, gx, gy, &push, true, sizeof(push));
+        }
+    }
+
+    for (int k = -d; k <= 0 && !tile_.x; ++k) {
         const int kk = k + d;
         for (int j = -a; j <= a; ++j) {
             for (int i = -a; i <= a; ++i) {
                 if (k * spt_area + j * spt_side + i >= 0)
                     continue;
                 const PushQ q{ i, j };
+                if (!account(k ? 2 : 1))
+                    return false;
 
                 dispatch(progDist_, dsDistA_[kk], gDstX, gDstY, &q, false);
                 const int idx = (k != 0) ? -k : 0;
@@ -642,7 +846,8 @@ bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
         }
     }
 
-    dispatch(progFinish_, dsFinish_, gDstX, gDstY, nullptr);
+    if (!tile_.x)
+        dispatch(progFinish_, dsFinish_, gDstX, gDstY, nullptr);
     if (withTimestamps)
         vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profileQueries_, 3);
     dispatch(progUnpack_, dsUnpack_, gUnpX, gDstY, nullptr, false);
@@ -657,11 +862,7 @@ bool NlmEngine::recordWorkload(VkCommandBuffer cmd, bool withTimestamps,
                             VK_PIPELINE_STAGE_HOST_BIT,
                             0, 1, &readback, 0, nullptr, 0, nullptr);
 
-    if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-        err = "vkEndCommandBuffer failed";
-        return false;
-    }
-    return true;
+    return end();
 }
 
 bool NlmEngine::process(const FrameView *window, const FrameView *refWindow,
@@ -714,13 +915,16 @@ bool NlmEngine::process(const FrameView *window, const FrameView *refWindow,
         segmentBegin = now;
     }
 
-    VkCommandBuffer submitCmd = (profiling && profileCmd_) ? profileCmd_ : cmd_;
+    const std::vector<VkCommandBuffer> &cmds =
+        (profiling && !profileCmds_.empty()) ? profileCmds_ : cmds_;
     vk.vkResetFences(ctx_->device, 1, &fence_);
-    VkSubmitInfo si{};
-    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers    = &submitCmd;
-    VkResult r = vk.vkQueueSubmit(ctx_->queue, 1, &si, fence_);
+    std::vector<VkSubmitInfo> submits(cmds.size());
+    for (size_t i = 0; i < cmds.size(); ++i) {
+        submits[i].sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submits[i].commandBufferCount = 1;
+        submits[i].pCommandBuffers    = &cmds[i];
+    }
+    VkResult r = vk.vkQueueSubmit(ctx_->queue, (uint32_t)submits.size(), submits.data(), fence_);
     if (profiling) {
         auto now = Clock::now();
         profile->cpuSubmitUs = elapsedUs(segmentBegin, now);

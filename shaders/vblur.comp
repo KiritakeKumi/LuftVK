@@ -43,16 +43,17 @@ void main()
         for (int j = -NLM_S; j <= NLM_S; ++j)
             sum += s_buf[col + ly + i * BY + j];
 
+        precise float lin = 1.0 - sum * NLM_H2_INV_NORM;    // the same in tile.comp
         float val;
         if (NLM_WMODE == 0) {
             val = exp(-sum * NLM_H2_INV_NORM);
         } else if (NLM_WMODE == 1) {
-            val = max(1.0 - sum * NLM_H2_INV_NORM, 0.0);
+            val = max(lin, 0.0);
         } else if (NLM_WMODE == 2) {
-            float t = max(1.0 - sum * NLM_H2_INV_NORM, 0.0);
+            float t = max(lin, 0.0);
             val = t * t;
         } else {
-            float t  = max(1.0 - sum * NLM_H2_INV_NORM, 0.0);
+            float t  = max(lin, 0.0);
             float t2 = t * t;
             float t4 = t2 * t2;
             val = t4 * t4;

@@ -1,0 +1,307 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// The whole denoiser after packing, in one pass over a TILE_X x TILE_Y tile and
+// for many offsets at a time. Only source texels are read from memory; patch
+// sums live in shared memory, the running sums in registers. The order of the
+// additions is that of the separate passes, so the result is the same.
+
+layout(constant_id = 15) const int TILE_X   = 16;
+layout(constant_id = 16) const int TILE_Y   = 8;
+layout(constant_id = 17) const int DIRS     = 1;    // directions held at once: 1 or 2
+layout(constant_id = 18) const int PER_INV  = 1;    // TILE_X * TILE_Y / LOCAL_X
+layout(constant_id = 19) const int RUN      = 1;    // row sums an invocation does at once
+layout(constant_id = 21) const int HOLD     = 1;    // 1: keep terms used twice in registers, 0: read again
+layout(constant_id = 20) const int SHARED_N = 640;  // DIRS * (DIST_N + ROWS_N)
+
+layout(local_size_x_id = 0) in;
+
+// Refs and sources hold all frames of the window, PITCH texels apart.
+layout(std430, set = 0, binding = 0) readonly  buffer Ref { uint  v[]; } refs[3];
+layout(std430, set = 0, binding = 1) readonly  buffer Src { uint  v[]; } srcs[3];
+layout(std430, set = 0, binding = 2)           buffer U2  { float v[]; } u2[3];
+layout(std430, set = 0, binding = 3)           buffer U2W { float v[]; } u2w;
+layout(std430, set = 0, binding = 4)           buffer U5  { float v[]; } u5;
+layout(std430, set = 0, binding = 5) writeonly buffer UZ  { float v[]; } uz[3];
+
+layout(push_constant) uniform Push {
+    int first;      // offsets count through frames, then rows, then columns
+    int count;
+    int total;
+    int a;
+    int d;
+    int pitch;      // texels from one frame to the next
+    int stride;     // VI_DIM_X again: with a power of two as a constant here,
+                    // Qualcomm's compiler fails (driver of the Adreno X1-85)
+} pc;
+
+const int LOCAL  = int(LOCAL_X);
+const int APR_X  = TILE_X + 2 * NLM_S;
+const int APR_Y  = TILE_Y + 2 * NLM_S;
+const int DIST_N = APR_X * APR_Y;
+const int ROWS_N = TILE_X * APR_Y;
+const int ROUNDS = (DIST_N + LOCAL - 1) / LOCAL;
+
+// Distances, then row sums. One array whose size is a plain constant:
+// Qualcomm's compiler lays out several arrays with computed sizes on top of
+// each other.
+const int ROWS_AT = DIRS * DIST_N;
+shared float s_mem[SHARED_N];
+
+bool inside(ivec2 p)
+{
+    return p.x >= 0 && p.x < VI_DIM_X && p.y >= 0 && p.y < VI_DIM_Y;
+}
+
+int index(ivec2 p) { return p.y * pc.stride + p.x; }
+
+float metric(vec3 p, vec3 q)
+{
+    vec3 e = p - q;
+    if (NLM_REF == 0)
+        return 3.0 * e.x * e.x;
+    if (NLM_REF == 1)
+        return 1.5 * (e.x * e.x + e.y * e.y);
+    if (NLM_REF == 2)
+        return e.x * e.x + e.y * e.y + e.z * e.z;
+    float mRed = (p.x + q.x) / 6.0;
+    return (2.0 / 3.0 + mRed) * e.x * e.x
+         + (4.0 / 3.0)        * e.y * e.y
+         + (1.0 - mRed)       * e.z * e.z;
+}
+
+#define TEXEL(NAME, BUF)                                                  \
+vec3 NAME(int i)                                                          \
+{                                                                         \
+    vec3 v = vec3(U1_GET(BUF, i, 0), 0.0, 0.0);                           \
+    if (NLM_CHANNELS > 1) v.y = U1_GET(BUF, i, 1);                        \
+    if (NLM_CHANNELS > 2) v.z = U1_GET(BUF, i, 2);                        \
+    return v;                                                             \
+}                                                                         \
+vec3 NAME(int frame, ivec2 p)                                             \
+{                                                                         \
+    return inside(p) ? NAME(frame + index(p)) : vec3(0.0);                \
+}
+
+TEXEL(refAt, refs)
+TEXEL(srcAt, srcs)
+
+float weight(float sum)
+{
+    if (NLM_WMODE == 0)
+        return exp(-sum * NLM_H2_INV_NORM);
+    precise float lin = 1.0 - sum * NLM_H2_INV_NORM;    // fused or not, but as in vblur.comp
+    float t = max(lin, 0.0);
+    if (NLM_WMODE == 1)
+        return t;
+    float t2 = t * t;
+    if (NLM_WMODE == 2)
+        return t2;
+    float t4 = t2 * t2;
+    return t4 * t4;
+}
+
+// Neighbouring sums share most of their terms, so each invocation reads a run of
+// them once and adds up several windows from its registers.
+void rowSums(int dir, int run)
+{
+    int across = TILE_X / RUN;
+    int x      = (run % across) * RUN;
+    int y      = run / across;
+    int from   = dir * DIST_N + y * APR_X + x;
+    int to     = ROWS_AT + dir * ROWS_N + y * TILE_X + x;
+    if (HOLD == 0) {
+        for (int r = 0; r < RUN; ++r) {
+            float sum = 0.0;
+            for (int j = 0; j <= 2 * NLM_S; ++j)
+                sum += s_mem[from + r + j];
+            s_mem[to + r] = sum;
+        }
+        return;
+    }
+    float w[RUN + 2 * NLM_S];
+    for (int j = 0; j < RUN + 2 * NLM_S; ++j)
+        w[j] = s_mem[from + j];
+    for (int r = 0; r < RUN; ++r) {
+        float sum = 0.0;
+        for (int j = 0; j <= 2 * NLM_S; ++j)
+            sum += w[r + j];
+        s_mem[to + r] = sum;
+    }
+}
+
+void patchWeights(int dir, ivec2 p, out float weights[PER_INV])
+{
+    int from = ROWS_AT + dir * ROWS_N + p.y * TILE_X + p.x;
+    if (HOLD == 0) {
+        for (int r = 0; r < PER_INV; ++r) {
+            float sum = 0.0;
+            for (int j = 0; j <= 2 * NLM_S; ++j)
+                sum += s_mem[from + (r + j) * TILE_X];
+            weights[r] = weight(sum);
+        }
+        return;
+    }
+    float w[PER_INV + 2 * NLM_S];
+    for (int j = 0; j < PER_INV + 2 * NLM_S; ++j)
+        w[j] = s_mem[from + j * TILE_X];
+    for (int r = 0; r < PER_INV; ++r) {
+        float sum = 0.0;
+        for (int j = 0; j <= 2 * NLM_S; ++j)
+            sum += w[r + j];
+        weights[r] = weight(sum);
+    }
+}
+
+ivec2 apron(ivec2 origin, int i) { return origin + ivec2(i % APR_X, i / APR_X) - NLM_S; }
+
+void main()
+{
+    int   me     = int(gl_LocalInvocationIndex);
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(TILE_X, TILE_Y);
+    int   side   = 2 * pc.a + 1;
+
+    // Away from the border nothing has to be tested pixel by pixel.
+    int  reach = NLM_S + pc.a;
+    bool inner = origin.x >= reach && origin.x + TILE_X + reach <= VI_DIM_X &&
+                 origin.y >= reach && origin.y + TILE_Y + reach <= VI_DIM_Y;
+
+    // This invocation's share of the apron, with the centre frame's texels in
+    // registers for all offsets.
+    const int KEPT = (HOLD != 0) ? ROUNDS : 1;
+    int  mid     = pc.d * pc.pitch;     // where the centre frame starts
+    int  area    = side * side;
+    ivec2 z[KEPT];
+    vec3  centre[KEPT];
+    if (HOLD != 0) {
+        for (int n = 0; n < KEPT; ++n) {
+            z[n]      = apron(origin, me + n * LOCAL);
+            centre[n] = refAt(mid, z[n]);
+        }
+    }
+
+    // It owns PER_INV output pixels in a column.
+    ivec2 mine = ivec2(me % TILE_X, (me / TILE_X) * PER_INV);
+    ivec2 x0   = origin + mine;
+    int   xi   = index(x0);
+    vec3  acc[PER_INV];
+    float accW[PER_INV];
+    float accM[PER_INV];
+    for (int r = 0; r < PER_INV; ++r) {
+        acc[r]  = vec3(0.0);
+        accW[r] = 0.0;
+        accM[r] = 1.1920929e-7;
+        if (pc.first != 0 && inside(x0 + ivec2(0, r))) {
+            int g   = xi + r * pc.stride;
+            acc[r].x = u2[0].v[g];
+            if (NLM_CHANNELS > 1) acc[r].y = u2[1].v[g];
+            if (NLM_CHANNELS > 2) acc[r].z = u2[2].v[g];
+            accW[r] = u2w.v[g];
+            accM[r] = u5.v[g];
+        }
+    }
+
+    for (int o = pc.first; o < pc.first + pc.count; ++o) {
+        int   k  = pc.d - o / area;             // frames before the centre
+        int   at = o % area;
+        ivec2 q  = ivec2(at % side, at / side) - pc.a;
+        int   qi = q.y * pc.stride + q.x;
+        int   fP = mid - k * pc.pitch;
+        int   fM = mid + k * pc.pitch;
+
+        float wP[PER_INV];
+        float wM[PER_INV];
+        for (int pass = 0; pass < 2; pass += DIRS) {
+            bool plus  = DIRS == 2 || pass == 0;
+            bool minus = DIRS == 2 || pass == 1;
+
+            // Two barriers do: whoever writes distances here has only readers
+            // of row sums left around it, and the other way round below.
+            //
+            // A pair counts when its own pixel lies in the picture; the pixel
+            // it is compared with reads as zero outside.
+            for (int n = 0; n < ROUNDS; ++n) {
+                int i = me + n * LOCAL;
+                if (DIST_N % LOCAL != 0 && i >= DIST_N)
+                    break;
+                ivec2 zn;
+                vec3  cn;
+                if (HOLD != 0) {
+                    zn = z[n];
+                    cn = centre[n];
+                } else {
+                    zn = apron(origin, i);
+                    cn = inner ? refAt(mid + index(zn)) : refAt(mid, zn);
+                }
+                int zi = index(zn);
+                float dP = 0.0, dM = 0.0;
+                if (inner) {
+                    if (plus)
+                        dP = metric(cn, refAt(fP + zi + qi));
+                    if (minus)
+                        dM = metric(refAt(fM + zi - qi), cn);
+                } else {
+                    if (plus && inside(zn))
+                        dP = metric(cn, refAt(fP, zn + q));
+                    if (minus && inside(zn - q))
+                        dM = metric(refAt(fM + zi - qi), cn);
+                }
+                if (DIRS == 2) {
+                    s_mem[i]          = dP;
+                    s_mem[DIST_N + i] = dM;
+                } else {
+                    s_mem[i] = plus ? dP : dM;
+                }
+            }
+            barrier();
+            for (int run = me; run < ROWS_N / RUN; run += LOCAL)
+                for (int dir = 0; dir < DIRS; ++dir)
+                    rowSums(dir, run);
+            barrier();
+            if (plus)
+                patchWeights(0, mine, wP);
+            if (minus)
+                patchWeights(DIRS - 1, mine, wM);
+        }
+
+        for (int r = 0; r < PER_INV; ++r) {
+            float u4 = wP[r];
+            float um = wM[r];
+            vec3  sP, sM;
+            if (inner) {
+                int g = xi + r * pc.stride;
+                sP = srcAt(fP + g + qi);
+                sM = srcAt(fM + g - qi);
+            } else {
+                ivec2 x = x0 + ivec2(0, r);
+                um *= inside(x - q) ? 1.0 : 0.0;
+                sP = srcAt(fP, x + q);
+                sM = srcAt(fM, x - q);
+            }
+            accM[r]  = max(u4, max(um, accM[r]));
+            acc[r]  += (u4 * sP) + (um * sM);
+            accW[r] += u4 + um;
+        }
+    }
+
+    for (int r = 0; r < PER_INV; ++r) {
+        if (inside(x0 + ivec2(0, r))) {
+            int g = xi + r * pc.stride;
+            if (pc.first + pc.count < pc.total) {
+                u2[0].v[g] = acc[r].x;
+                if (NLM_CHANNELS > 1) u2[1].v[g] = acc[r].y;
+                if (NLM_CHANNELS > 2) u2[2].v[g] = acc[r].z;
+                u2w.v[g] = accW[r];
+                u5.v[g]  = accM[r];
+            } else {
+                float m   = NLM_WREF * accM[r];
+                float den = m + accW[r];
+                vec3  res = (srcAt(mid + g) * m + acc[r]) / den;
+                uz[0].v[g] = res.x;
+                if (NLM_CHANNELS > 1) uz[1].v[g] = res.y;
+                if (NLM_CHANNELS > 2) uz[2].v[g] = res.z;
+            }
+        }
+    }
+}

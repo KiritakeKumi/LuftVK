@@ -36,6 +36,10 @@ struct InfoReport {
     int         blockY      = 0;
     int         blockResult = 0;
     int         dispatches  = 0;
+    int         invocations = 0;
+    int         sharedBytes = 0;
+    int         offsets     = 0;    // per dispatch, 0 for the separate passes
+    int         submissions = 0;
 };
 
 struct ProfileReport {
