@@ -1,0 +1,58 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "pnlm_common.glsl"
+
+// Blends the four patch estimates of every pixel and writes the plane in the
+// format of the guide, which for the final result is that of the clip.
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer SrcBuf { uint  v[]; } src[3];
+layout(std430, set = 0, binding = 1) readonly  buffer EstBuf { uint  v[]; } est;
+layout(std430, set = 0, binding = 2) readonly  buffer FlatBuf{ float v[]; } flt;
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf { uint  v[]; } outb[3];
+
+void main()
+{
+    int per = 1 << GUI_SHIFT;
+    int row = (VI_DIM_X + per - 1) >> GUI_SHIFT;
+    int wx  = int(gl_GlobalInvocationID.x);
+    int y   = int(gl_GlobalInvocationID.y) + pc.row0;
+    if (wx >= row || y >= pc.row1)
+        return;
+
+    int slot = slotOf(pc.tCenter);
+    int gy   = y / STEP;
+    int fy   = y - gy * STEP;
+    for (int c = 0; c < NLM_CHANNELS; ++c) {
+        uint word = 0u;
+        for (int s = 0; s < per; ++s) {
+            int x = wx * per + s;
+            if (x >= VI_DIM_X)
+                break;
+            float noisy = SRC_GET(src, c, slot, x + PAD, y + PAD);
+            int   gx  = x / STEP;
+            int   fx  = x - gx * STEP;
+            float sum = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                int   ox = (k & 1), oy = (k >> 1);
+                int   i  = fx + STEP - STEP * ox;
+                int   j  = fy + STEP - STEP * oy;
+                int   p  = ((gy + oy) % EST_ROWS) * PATCHES_X + gx + ox;
+                vec2  h  = unpackHalf2x16(est.v[(p * NLM_CHANNELS + c) * 18 + j * 3 + (i >> 1)]);
+                float f  = flt.v[p * 4];
+                float e  = mix(((i & 1) == 0) ? h.x : h.y, flt.v[p * 4 + 1 + c] - noisy, f);
+                sum += e * float(min(i + 1, PATCH - i) * min(j + 1, PATCH - j));
+            }
+            // The tents of overlapping patches add up to 4 along either axis.
+            float v = noisy + sum * (1.0 / 16.0);
+            if (GUI_FLOAT == 1)
+                word = floatBitsToUint(v);
+            else if (GUI_FLOAT == 2)
+                word |= packHalfRTE(v) << uint(s * 16);
+            else
+                word |= uint(clamp(roundEven(v * GUI_MAX), 0.0, GUI_MAX)) << uint(s * (32 / per));
+        }
+        outb[c].v[y * row + wx] = word;
+    }
+}

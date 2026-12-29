@@ -1,0 +1,92 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "pnlm_common.glsl"
+
+// Doubles the vectors of the coarser level and refines them by RANGE. Each of
+// 8x8 invocations compares a cell of CELL x CELL pixels for every candidate.
+
+layout(local_size_x_id = 0) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint  v[]; } src[3];
+layout(std430, set = 0, binding = 1) readonly buffer PyrBuf { float v[]; } pyr;
+layout(std430, set = 0, binding = 2)          buffer VecBuf { int   v[]; } vec;
+
+const int SIDE  = 2 * RANGE + 1;
+const int AREA  = SIDE * SIDE;
+const int WIN   = CELL + 2 * RANGE;
+const int WIN2  = WIN * WIN;
+const int CELL2 = CELL * CELL;
+
+shared uint s_sum[2 * (AREA + 1)];
+
+float fetch(int c, int slot, ivec2 p)
+{
+    if (LEVEL == 0)
+        return SRC_GET(src, c, slot, p.x, p.y);
+    return pyr.v[slot * PYR_SLOT + p.y * PYR_W1 + p.x];
+}
+
+void main()
+{
+    int  li   = int(gl_LocalInvocationID.x);
+    int  side = li >> 6;
+    int  t    = int(gl_WorkGroupID.z) + pc.tFirst;
+    ivec2 blk = ivec2(gl_WorkGroupID.xy);
+    blk.x     = blk.x * (int(LOCAL_X) >> 6) + side;
+    bool live = t != pc.tCenter && blk.x < BLOCKS_X;
+    int  sums = side * (AREA + 1);
+
+    if ((li & 63) <= AREA)
+        s_sum[sums + (li & 63)] = 0u;
+    memoryBarrierShared();
+    barrier();
+
+    int   self = (t * BLOCKS_Y + blk.y) * BLOCKS_X + blk.x;
+    ivec2 mv   = ivec2(0);
+    if (live) {
+        mv = 2 * unpackVector(vec.v[self]);
+        ivec2 at = ((blk * BLOCK_SIDE * STEP - STEP + PAD + 12) >> LEVEL) - 4 * CELL +
+                   CELL * ivec2(li & 7, (li >> 3) & 7);
+        int   ref = slotOf(pc.tCenter), oth = slotOf(t);
+        float cost[AREA];
+        float still = 0.0;
+        for (int k = 0; k < AREA; ++k)
+            cost[k] = 0.0;
+        for (int c = 0; c < ((LEVEL == 0) ? NLM_CHANNELS : 1); ++c) {
+            float win[WIN2];
+            for (int j = 0; j < WIN; ++j)
+                for (int i = 0; i < WIN; ++i)
+                    win[j * WIN + i] = fetch(c, oth, at + mv + ivec2(i, j) - RANGE);
+            for (int i = 0; i < CELL2; ++i) {
+                ivec2 o = ivec2(i % CELL, i / CELL);
+                float r = fetch(c, ref, at + o);
+                if (LEVEL == 0)
+                    still += abs(r - fetch(c, oth, at + o));
+                for (int k = 0; k < AREA; ++k)
+                    cost[k] += abs(r - win[(k / SIDE + o.y) * WIN + k % SIDE + o.x]);
+            }
+        }
+        float scale = 65536.0 / float((LEVEL == 0) ? NLM_CHANNELS : 1);
+        for (int k = 0; k < AREA; ++k)
+            atomicAdd(s_sum[sums + k], uint(min(cost[k], float(3 * CELL2)) * scale));
+        atomicAdd(s_sum[sums + AREA], uint(min(still, float(3 * CELL2)) * scale));
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (live && (li & 63) == 0) {
+        // Start from the middle, so that ties keep the vector.
+        int  best = AREA / 2;
+        uint low  = s_sum[sums + best];
+        for (int k = 0; k < AREA; ++k)
+            if (s_sum[sums + k] < low) {
+                low  = s_sum[sums + k];
+                best = k;
+            }
+        mv += ivec2(best % SIDE, best / SIDE) - RANGE;
+        // Motion has to be worth more than what noise alone gains by choice.
+        if (LEVEL == 0 && float(s_sum[sums + AREA]) * 0.98 <= float(low))
+            mv = ivec2(0);
+        vec.v[self] = packVector(mv);
+    }
+}

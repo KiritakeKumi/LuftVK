@@ -1,0 +1,65 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "pnlm_common.glsl"
+
+// Full search at a quarter of the resolution, one workgroup per block and
+// neighbouring frame. The costs are integers, so that their minimum does not
+// depend on the order in which invocations arrive.
+
+layout(local_size_x_id = 0) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer PyrBuf { float v[]; } pyr;
+layout(std430, set = 0, binding = 1) writeonly buffer VecBuf { int   v[]; } vec;
+
+const int N     = 8;
+const int SIDE  = 2 * RANGE + 1;
+const int WIN   = N + 2 * RANGE;
+const int WIN2  = WIN * WIN;
+
+shared float s_ref[N * N];
+shared float s_win[WIN2];
+shared uint  s_best;
+
+void main()
+{
+    int  li = int(gl_LocalInvocationID.x);
+    int  t  = int(gl_WorkGroupID.z) + pc.tFirst;
+    bool live = t != pc.tCenter;
+
+    ivec2 blk = ivec2(gl_WorkGroupID.xy);
+    ivec2 at  = ((blk * BLOCK_SIDE * STEP - STEP + PAD + 12) >> 2) - N / 2;
+    int   ref = slotOf(pc.tCenter) * PYR_SLOT + PYR_OFF2;
+    int   oth = slotOf(t) * PYR_SLOT + PYR_OFF2;
+
+    if (live) {
+        for (int i = li; i < N * N; i += int(LOCAL_X))
+            s_ref[i] = pyr.v[ref + (at.y + i / N) * PYR_W2 + at.x + i % N];
+        for (int i = li; i < WIN2; i += int(LOCAL_X))
+            s_win[i] = pyr.v[oth + (at.y + i / WIN - RANGE) * PYR_W2 + at.x + i % WIN - RANGE];
+    }
+    if (li == 0)
+        s_best = 0xFFFFFFFFu;
+    memoryBarrierShared();
+    barrier();
+
+    if (live) {
+        uint best = 0xFFFFFFFFu;
+        for (int c = li; c < SIDE * SIDE; c += int(LOCAL_X)) {
+            int   dx = c % SIDE, dy = c / SIDE;
+            float s  = float(abs(dx - RANGE) + abs(dy - RANGE)) * (0.2 / 255.0);
+            for (int j = 0; j < N; ++j)
+                for (int i = 0; i < N; ++i)
+                    s += abs(s_ref[j * N + i] - s_win[(dy + j) * WIN + dx + i]);
+            best = min(best, (uint(min(s, 63.0) * 65536.0) << 10) | uint(c));
+        }
+        atomicMin(s_best, best);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (live && li == 0) {
+        int c = int(s_best & 1023u);
+        vec.v[(t * BLOCKS_Y + blk.y) * BLOCKS_X + blk.x] =
+            packVector(ivec2(c % SIDE, c / SIDE) - RANGE);
+    }
+}

@@ -1,0 +1,44 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "pnlm_common.glsl"
+
+// Copies a frame into its ring slot and mirrors its edges into the padding.
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer RawBuf { uint v[]; } raw[3];
+layout(std430, set = 0, binding = 1) writeonly buffer SrcBuf { uint v[]; } src[3];
+
+int mirror(int x, int n)
+{
+    int m = x % (2 * n);
+    if (m < 0)
+        m += 2 * n;
+    return (m < n) ? m : 2 * n - 1 - m;
+}
+
+void main()
+{
+    int wx = int(gl_GlobalInvocationID.x);
+    int y  = int(gl_GlobalInvocationID.y);
+    if (wx >= SRC_STRIDE || y * SRC_STRIDE >= SRC_SLOT)
+        return;
+
+    int per     = 1 << SRC_SHIFT;
+    int bits    = 32 / per;
+    int rowBase = pc.level * ROW_WORDS * VI_DIM_Y + mirror(y - PAD, VI_DIM_Y) * ROW_WORDS;
+    int dst     = pc.slot * SRC_SLOT + y * SRC_STRIDE + wx;
+
+    for (int c = 0; c < NLM_CHANNELS; ++c) {
+        uint word = 0u;
+        for (int i = 0; i < per; ++i) {
+            int  x = mirror(wx * per + i - PAD, VI_DIM_X);
+            uint w = raw[c].v[rowBase + (x >> SRC_SHIFT)];
+            if (per == 1)
+                word = w;
+            else
+                word |= bitfieldExtract(w, (x & (per - 1)) * bits, bits) << uint(i * bits);
+        }
+        src[c].v[dst] = word;
+    }
+}

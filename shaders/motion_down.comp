@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "pnlm_common.glsl"
+
+// Halves a frame for the motion search: level 1 from the frame, with the mean
+// of its channels, level 2 from level 1.
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint  v[]; } src[3];
+layout(std430, set = 0, binding = 1)          buffer PyrBuf { float v[]; } pyr;
+
+void main()
+{
+    ivec2 p    = ivec2(gl_GlobalInvocationID.xy);
+    int   w    = (pc.level == 1) ? PYR_W1 : PYR_W2;
+    int   base = pc.slot * PYR_SLOT;
+    int   end  = (pc.level == 1) ? PYR_OFF2 : PYR_SLOT - PYR_OFF2;
+    if (p.x >= w || (p.y + 1) * w > end)
+        return;
+
+    float sum = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        ivec2 q = 2 * p + ivec2(k & 1, k >> 1);
+        if (pc.level == 1) {
+            for (int c = 0; c < NLM_CHANNELS; ++c)
+                sum += SRC_GET(src, c, pc.slot, q.x, q.y);
+        } else {
+            sum += pyr.v[base + q.y * PYR_W1 + q.x];
+        }
+    }
+    if (pc.level == 1)
+        pyr.v[base + p.y * w + p.x] = sum * (0.25 / float(NLM_CHANNELS));
+    else
+        pyr.v[base + PYR_OFF2 + p.y * w + p.x] = sum * 0.25;
+}

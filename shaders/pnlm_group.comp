@@ -1,0 +1,177 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "pnlm_common.glsl"
+
+// Patch-based non-local means (Davy & Ehret, "GPU acceleration of NL-means,
+// BM3D and VBM3D"): finds the most similar patches of every reference patch and
+// averages them. One workgroup covers one or two blocks, one invocation a cell
+// of 3x3 pixels; the squared differences of four cells add up to a patch's.
+
+layout(local_size_x_id = 0) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer GuiBuf { uint  v[]; } gui[3];
+layout(std430, set = 0, binding = 1) readonly  buffer SrcBuf { uint  v[]; } src[3];
+layout(std430, set = 0, binding = 2) readonly  buffer VecBuf { int   v[]; } vec;
+layout(std430, set = 0, binding = 3) writeonly buffer EstBuf { uint  v[]; } est;
+layout(std430, set = 0, binding = 4) writeonly buffer FlatBuf{ float v[]; } flt;
+
+const int SIDE = 2 * SEARCH_A + 1;
+const int AREA = SIDE * SIDE;
+const int WIN  = SIDE + 2;
+const int WIN2 = WIN * WIN;
+const uint NONE    = 0xFFFFFFFFu;
+const uint ID_MASK = (1u << ID_BITS) - 1u;
+const int SHARED_LEN = int(LOCAL_X) * BATCH;
+
+shared float s_cell[SHARED_LEN];
+
+ivec2 blockVector(int t, int block)
+{
+    return (MOTION != 0 && t != pc.tCenter) ? unpackVector(vec.v[t * BLOCKS_X * BLOCKS_Y + block])
+                                            : ivec2(0);
+}
+
+void main()
+{
+    int  li    = int(gl_LocalInvocationID.x);
+    int  cx    = li & 7;
+    int  cy    = (li >> 3) & 7;
+    int  bx    = int(gl_WorkGroupID.x) * (int(LOCAL_X) >> 6) + (li >> 6);
+    int  by    = int(gl_WorkGroupID.y) + pc.row0;
+    int  px    = bx * BLOCK_SIDE + cx;
+    int  py    = by * BLOCK_SIDE + cy;
+    bool patchHere = cx < 7 && cy < 7 && px < PATCHES_X && py < PATCHES_Y;
+    // An odd number of blocks leaves half a workgroup with nothing to do.
+    bx = min(bx, BLOCKS_X - 1);
+    int  block = by * BLOCKS_X + bx;
+    ivec2 pos  = ivec2(bx * BLOCK_SIDE + cx, py) * STEP - STEP;
+    ivec2 at   = pos + PAD;
+    int  base  = patchHere ? li : 0;
+
+    // Candidates may not reach further outside the frame than the patch itself:
+    // mirrored noise would match the noise it was copied from.
+    ivec2 lo = min(ivec2(0), pos);
+    ivec2 hi = max(ivec2(VI_DIM_X, VI_DIM_Y) - PATCH, pos);
+
+    float ref[3 * 9];
+    int   centre = slotOf(pc.tCenter);
+    for (int c = 0; c < NLM_CHANNELS; ++c)
+        for (int i = 0; i < 9; ++i)
+            ref[c * 9 + i] = GUI_GET(gui, c, centre, at.x + i % 3, at.y + i / 3);
+
+    uint keys[MATCHES];
+    for (int i = 0; i < MATCHES; ++i)
+        keys[i] = NONE;
+
+    for (int t = pc.tFirst; t <= pc.tLast; ++t) {
+        ivec2 mv   = blockVector(t, block);
+        int   slot = slotOf(t);
+        float ssd[AREA];
+        for (int k = 0; k < AREA; ++k)
+            ssd[k] = 0.0;
+        for (int c = 0; c < NLM_CHANNELS; ++c) {
+            float win[WIN2];
+            for (int j = 0; j < WIN; ++j)
+                for (int i = 0; i < WIN; ++i)
+                    win[j * WIN + i] = GUI_GET(gui, c, slot, at.x + mv.x + i - SEARCH_A,
+                                               at.y + mv.y + j - SEARCH_A);
+            for (int dy = 0; dy < SIDE; ++dy)
+                for (int dx = 0; dx < SIDE; ++dx) {
+                    float s = 0.0;
+                    for (int j = 0; j < 3; ++j)
+                        for (int i = 0; i < 3; ++i) {
+                            float e = win[(dy + j) * WIN + dx + i] - ref[c * 9 + j * 3 + i];
+                            s += e * e;
+                        }
+                    ssd[dy * SIDE + dx] += s;
+                }
+        }
+
+        for (int first = 0; first < AREA; first += BATCH) {
+            for (int k = 0; k < BATCH; ++k)
+                if (first + k < AREA)
+                    s_cell[k * int(LOCAL_X) + li] = ssd[first + k];
+            memoryBarrierShared();
+            barrier();
+            for (int k = 0; k < BATCH; ++k) {
+                int cand = first + k;
+                if (cand >= AREA)
+                    break;
+                int   s = k * int(LOCAL_X) + base;
+                float d = (s_cell[s] + s_cell[s + 1]) + (s_cell[s + 8] + s_cell[s + 9]);
+                ivec2 q = pos + mv + ivec2(cand % SIDE, cand / SIDE) - SEARCH_A;
+                bool  ok = all(greaterThanEqual(q, lo)) && all(lessThanEqual(q, hi)) &&
+                           !(t == pc.tCenter && cand == AREA / 2);
+                uint key = ok ? ((floatBitsToUint(d) & ~ID_MASK) | uint(t * AREA + cand)) : NONE;
+                for (int i = 0; i < MATCHES; ++i) {
+                    uint a  = keys[i];
+                    keys[i] = min(a, key);
+                    key     = max(a, key);
+                }
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+    }
+
+    if (!patchHere)
+        return;
+
+    int   word[MATCHES];        // where each match starts, and its weight
+    float weight[MATCHES];
+    ivec2 match[MATCHES];
+    float wsum  = 1.0;
+    float count = 1.0;
+    for (int i = 0; i < MATCHES; ++i) {
+        if (keys[i] == NONE) {
+            word[i]   = centre;
+            match[i]  = at;
+            weight[i] = -1.0;
+            continue;
+        }
+        int   id = int(keys[i] & ID_MASK);
+        int   t  = id / AREA;
+        int   c  = id % AREA;
+        float d  = uintBitsToFloat(keys[i] & ~ID_MASK) * (1.0 / float(36 * NLM_CHANNELS));
+        word[i]   = slotOf(t);
+        match[i]  = at + blockVector(t, block) + ivec2(c % SIDE, c / SIDE) - SEARCH_A;
+        weight[i] = exp(-max(d - W_SUB, 0.0) * W_INV);
+        wsum  += weight[i];
+        count += 1.0;
+    }
+
+    int   p     = (py % EST_ROWS) * PATCHES_X + px;
+    float norm  = 1.0 / wsum;
+    float inv   = 1.0 / (36.0 * count);
+    float var   = 0.0;
+    for (int c = 0; c < NLM_CHANNELS; ++c) {
+        float pivot = SRC_GET(src, c, centre, at.x, at.y);
+        float s1 = 0.0, s2 = 0.0;
+        for (int j = 0; j < PATCH; ++j)
+            for (int h = 0; h < PATCH / 2; ++h) {
+                vec2 res;
+                for (int e = 0; e < 2; ++e) {
+                    int   i = 2 * h + e;
+                    float r = SRC_GET(src, c, centre, at.x + i, at.y + j) - pivot;
+                    float a = 0.0;
+                    s1 += r;
+                    s2 += r * r;
+                    for (int m = 0; m < MATCHES; ++m) {
+                        if (weight[m] < 0.0)
+                            continue;
+                        float v = SRC_GET(src, c, word[m], match[m].x + i, match[m].y + j) - pivot;
+                        s1 += v;
+                        s2 += v * v;
+                        a  += weight[m] * (v - r);
+                    }
+                    res[e] = a * norm;
+                }
+                est.v[(p * NLM_CHANNELS + c) * 18 + j * 3 + h] = packHalf2x16(res);
+            }
+        float mean = s1 * inv;
+        flt.v[p * 4 + 1 + c] = pivot + mean;
+        var += s2 * inv - mean * mean;
+    }
+    // A group that varies no more than the noise does is flat: use its mean.
+    flt.v[p * 4] = clamp((1.6 - var * V_INV) * (1.0 / 0.7), 0.0, 1.0);
+}

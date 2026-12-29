@@ -55,8 +55,9 @@ shader_args = ['--target-env=vulkan1.3', '-O']
 shader_inc  = ['-I', meson.current_source_dir() / 'shaders']
 
 nlm_shaders = ['pack', 'distance', 'hblur', 'vblur', 'accum', 'finish', 'unpack',
-               'tile', 'bwdif']
-shader_common = files('shaders/common.glsl', 'shaders/bwdif_kernel.glsl')
+               'tile', 'bwdif',
+               'pnlm_load', 'pnlm_group', 'pnlm_merge',
+               'motion_down', 'motion_search', 'motion_refine']
 
 nlm_spv_headers = []
 foreach name : nlm_shaders
@@ -175,6 +176,7 @@ luftvk_engine = static_library('luftvk_engine',
   'src/nlm_engine.cpp',
   'src/deint_engine.cpp',
   'src/comb_detect.cpp',
+  'src/pnlm_engine.cpp',
   nlm_spv_headers,
   include_directories : include_directories('src'),
   dependencies : [vma_dep],
@@ -189,6 +191,7 @@ luftvk = shared_library('LuftVK',
   'src/vs_api3.cpp',
   'src/vs_api4.cpp',
   'src/vs_deint4.cpp',
+  'src/vs_pnlm4.cpp',
   cpp_args : vs_inc_args,
   dependencies : [engine_dep],
   name_prefix : '',
