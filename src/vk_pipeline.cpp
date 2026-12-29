@@ -1,6 +1,8 @@
 #include "vk_pipeline.h"
 
+#include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace luftvk {
 
@@ -166,6 +168,37 @@ void computeBarrier(VkContext &ctx, VkCommandBuffer cmd)
                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+VkResult FenceWaiter::wait(VkContext &ctx, VkFence fence)
+{
+    using Clock = std::chrono::steady_clock;
+    using std::chrono::milliseconds;
+    constexpr milliseconds kMargin{20};             // a timer tick and some slack
+    constexpr uint64_t     kTimeoutNs = 10ull * 1000 * 1000 * 1000;
+
+    const auto begin = Clock::now();
+    VkResult   r     = VK_NOT_READY;
+    if (expected_ > kMargin) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(expected_ - kMargin);
+        r = ctx.vk.vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, (uint64_t)ns.count());
+        if (r == VK_TIMEOUT)
+            r = VK_NOT_READY;
+    }
+    const auto pollUntil = Clock::now() + 2 * kMargin;
+    while (r == VK_NOT_READY) {
+        r = ctx.vk.vkGetFenceStatus(ctx.device, fence);
+        if (r != VK_NOT_READY)
+            break;
+        if (Clock::now() >= pollUntil) {
+            r = ctx.vk.vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, kTimeoutNs);
+            break;
+        }
+        std::this_thread::yield();
+    }
+    // Bounded, so that one stalled frame does not make the next ones block late.
+    expected_ = std::min<Clock::duration>(Clock::now() - begin, milliseconds(1000));
+    return r;
 }
 
 }

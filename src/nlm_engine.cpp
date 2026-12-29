@@ -730,7 +730,7 @@ bool NlmEngine::process(const FrameView *window, const FrameView *refWindow,
         err = "vkQueueSubmit failed (VkResult " + std::to_string((int)r) + ")";
         return false;
     }
-    r = vk.vkWaitForFences(ctx_->device, 1, &fence_, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    r = fenceWaiter_.wait(*ctx_, fence_);
     if (profiling) {
         auto now = Clock::now();
         profile->cpuWaitUs = elapsedUs(segmentBegin, now);

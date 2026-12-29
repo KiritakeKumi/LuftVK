@@ -2,6 +2,7 @@
 
 #include "vk_context.h"
 
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -51,5 +52,16 @@ void writeDescriptor(VkContext &ctx, VkDescriptorSet set, uint32_t binding,
                      const std::vector<BufRange> &ranges);
 
 void computeBarrier(VkContext &ctx, VkCommandBuffer cmd);
+
+// Waits for a fence without paying for a late wake-up: blocking until it signals
+// can overshoot by a whole 15.6 ms timer tick on Windows. This blocks for most of
+// the time the previous submission took and polls for the rest.
+class FenceWaiter {
+public:
+    VkResult wait(VkContext &ctx, VkFence fence);
+
+private:
+    std::chrono::steady_clock::duration expected_{0};
+};
 
 }

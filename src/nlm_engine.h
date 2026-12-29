@@ -76,6 +76,7 @@ private:
     VkCommandBuffer profileCmd_      = VK_NULL_HANDLE;
     VkQueryPool     profileQueries_  = VK_NULL_HANDLE;
     VkFence         fence_           = VK_NULL_HANDLE;
+    FenceWaiter     fenceWaiter_;
 };
 
 }
