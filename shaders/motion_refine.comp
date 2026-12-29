@@ -18,7 +18,6 @@ const int SIDE  = 2 * RANGE + 1;
 const int AREA  = SIDE * SIDE;
 const int COSTS = AREA + 1;             // the last one is that of no motion
 const int WIN   = CELL + 2 * RANGE;
-const int WIN2  = WIN * WIN;
 const int ROUND = 14;                   // candidates added up at a time
 
 // Adding up through shared memory in rounds, as an atomic addition for every
@@ -60,21 +59,29 @@ void main()
                    CELL * ivec2(cell & 7, cell >> 3);
         int   ref = slotOf(pc.tCenter), oth = slotOf(t);
         [[unroll]] for (int c = 0; c < ((LEVEL == 0) ? NLM_CHANNELS : 1); ++c) {
-            float win[WIN2];
-            [[unroll]] for (int j = 0; j < WIN; ++j)
-                [[unroll]] for (int i = 0; i < WIN; i += 4) {
-                    vec4 q = fetch(c, oth, at.x + mv.x + i - RANGE, at.y + mv.y + j - RANGE);
-                    [[unroll]] for (int e = 0; e < 4; ++e)
-                        if (i + e < WIN)
-                            win[j * WIN + i + e] = q[e];
-                }
+            vec3 r[CELL];
             [[unroll]] for (int j = 0; j < CELL; ++j) {
-                vec4 r = fetch(c, ref, at.x, at.y + j);
-                vec4 z = (LEVEL == 0) ? abs(r - fetch(c, oth, at.x, at.y + j)) : vec4(0.0);
-                [[unroll]] for (int i = 0; i < CELL; ++i) {
-                    cost[AREA] += z[i];
-                    [[unroll]] for (int k = 0; k < AREA; ++k)
-                        cost[k] += abs(r[i] - win[(k / SIDE + j) * WIN + k % SIDE + i]);
+                vec3 q = fetch(c, ref, at.x, at.y + j).xyz;
+                r[j] = q;
+                if (LEVEL == 0)
+                    cost[AREA] += dot(abs(q - fetch(c, oth, at.x, at.y + j).xyz), vec3(1.0));
+            }
+            // One row of the window at a time, as it takes the fewest registers.
+            [[unroll]] for (int w = 0; w < WIN; ++w) {
+                float line[WIN + 3];
+                [[unroll]] for (int i = 0; i < WIN; i += 4) {
+                    vec4 q = fetch(c, oth, at.x + mv.x + i - RANGE, at.y + mv.y + w - RANGE);
+                    line[i]     = q.x;
+                    line[i + 1] = q.y;
+                    line[i + 2] = q.z;
+                    line[i + 3] = q.w;
+                }
+                [[unroll]] for (int j = 0; j < CELL; ++j) {
+                    int dy = w - j;
+                    if (dy >= 0 && dy < SIDE)
+                        [[unroll]] for (int dx = 0; dx < SIDE; ++dx)
+                            [[unroll]] for (int i = 0; i < CELL; ++i)
+                                cost[max(dy, 0) * SIDE + dx] += abs(line[dx + i] - r[j][i]);
                 }
             }
         }

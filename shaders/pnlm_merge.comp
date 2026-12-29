@@ -39,7 +39,7 @@ void main()
                 int   i  = fx + STEP - STEP * ox;
                 int   j  = fy + STEP - STEP * oy;
                 int   p  = ((gy + oy) % EST_ROWS) * PATCHES_X + gx + ox;
-                vec2  h  = unpackHalf2x16(est.v[(p * NLM_CHANNELS + c) * 18 + j * 3 + (i >> 1)]);
+                vec2  h  = unpackHalf2x16(est.v[estWord(gy + oy, gx + ox, c, j) + (i >> 1)]);
                 float f  = flt.v[p * 4];
                 float e  = mix(((i & 1) == 0) ? h.x : h.y, flt.v[p * 4 + 1 + c] - noisy, f);
                 sum += e * float(min(i + 1, PATCH - i) * min(j + 1, PATCH - j));

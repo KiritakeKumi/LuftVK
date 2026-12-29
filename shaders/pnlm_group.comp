@@ -22,7 +22,6 @@ DEFINE_QUAD(srcQuad, src, SRC_SHIFT, SMP_FLOAT, SMP_MAXVAL)
 const int SIDE = 2 * SEARCH_A + 1;
 const int AREA = SIDE * SIDE;
 const int WIN  = SIDE + 2;
-const int WIN2 = WIN * WIN;
 const uint NONE    = 0xFFFFFFFFu;
 const uint ID_MASK = (1u << ID_BITS) - 1u;
 const int SHARED_LEN = int(LOCAL_X) * BATCH;
@@ -79,15 +78,11 @@ void main()
     ivec2 lo = min(ivec2(0), pos);
     ivec2 hi = max(ivec2(VI_DIM_X, VI_DIM_Y) - PATCH, pos);
 
-    float ref[3 * 9];
+    vec3  ref[3 * 3];
     int   centre = slotOf(pc.tCenter);
     [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c)
-        [[unroll]] for (int j = 0; j < 3; ++j) {
-            vec4 q = guiQuad(c, guiWord(centre, 0, at.y + j), at.x);
-            ref[c * 9 + j * 3]     = q.x;
-            ref[c * 9 + j * 3 + 1] = q.y;
-            ref[c * 9 + j * 3 + 2] = q.z;
-        }
+        [[unroll]] for (int j = 0; j < 3; ++j) 
+            ref[c * 3 + j] = guiQuad(c, guiWord(centre, 0, at.y + j), at.x).xyz;
 
     int  shift = ((px & 1) + 2 * (py & 1)) << (PAIR_BITS - 2);
     uint keys[MATCHES];
@@ -101,26 +96,27 @@ void main()
         [[unroll]] for (int k = 0; k < AREA; ++k)
             ssd[k] = 0.0;
         [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c) {
-            float win[WIN2];
-            [[unroll]] for (int j = 0; j < WIN; ++j) {
-                int row = guiWord(slot, 0, at.y + mv.y + j - SEARCH_A);
+            // One row of the window at a time takes far fewer registers than all
+            // of it; it meets every row of the cell that some candidate puts there.
+            [[unroll]] for (int w = 0; w < WIN; ++w) {
+                int   row = guiWord(slot, 0, at.y + mv.y + w - SEARCH_A);
+                float line[WIN + 3];
                 [[unroll]] for (int i = 0; i < WIN; i += 4) {
                     vec4 q = guiQuad(c, row, at.x + mv.x + i - SEARCH_A);
-                    [[unroll]] for (int e = 0; e < 4; ++e)
-                        if (i + e < WIN)
-                            win[j * WIN + i + e] = q[e];
+                    line[i]     = q.x;
+                    line[i + 1] = q.y;
+                    line[i + 2] = q.z;
+                    line[i + 3] = q.w;
+                }
+                [[unroll]] for (int j = 0; j < 3; ++j) {
+                    int dy = w - j;
+                    if (dy >= 0 && dy < SIDE)
+                        [[unroll]] for (int dx = 0; dx < SIDE; ++dx) {
+                            vec3 e = vec3(line[dx], line[dx + 1], line[dx + 2]) - ref[c * 3 + j];
+                            ssd[max(dy, 0) * SIDE + dx] += dot(e, e);
+                        }
                 }
             }
-            [[unroll]] for (int dy = 0; dy < SIDE; ++dy)
-                [[unroll]] for (int dx = 0; dx < SIDE; ++dx) {
-                    float s = 0.0;
-                    [[unroll]] for (int j = 0; j < 3; ++j)
-                        [[unroll]] for (int i = 0; i < 3; ++i) {
-                            float e = win[(dy + j) * WIN + dx + i] - ref[c * 9 + j * 3 + i];
-                            s += e * e;
-                        }
-                    ssd[dy * SIDE + dx] += s;
-                }
         }
 
         for (int first = 0; first < AREA; first += BATCH) {
@@ -154,28 +150,22 @@ void main()
     if (!patchHere)
         return;
 
-    // The patch itself counts in full; what its matches add is kept as the
-    // difference to it.
     const int LEN = NLM_CHANNELS * PATCH;
-    vec4  ref0[LEN], sum0[LEN];         // pixels 0..3 of every row
-    vec2  ref1[LEN], sum1[LEN];         // pixels 4 and 5
+    vec4  sum0[LEN];                    // pixels 0..3 of every row
+    vec2  sum1[LEN];                    // pixels 4 and 5
     float pivot[3], s1[3], s2[3];
+    int   self = srcWord(centre, 0, at.y);
     [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c) {
+        pivot[c] = srcQuad(c, self, at.x).x;
         s1[c] = 0.0;
         s2[c] = 0.0;
         [[unroll]] for (int j = 0; j < PATCH; ++j) {
-            int  k   = c * PATCH + j;
-            int  row = srcWord(centre, 0, at.y + j);
-            vec4 q0  = srcQuad(c, row, at.x);
-            vec2 q1  = srcQuad(c, row, at.x + 2).zw;
-            if (j == 0)
-                pivot[c] = q0.x;
-            ref0[k] = q0 - pivot[c];
-            ref1[k] = q1 - pivot[c];
-            sum0[k] = vec4(0.0);
-            sum1[k] = vec2(0.0);
-            s1[c] += dot(ref0[k], vec4(1.0)) + ref1[k].x + ref1[k].y;
-            s2[c] += dot(ref0[k], ref0[k]) + dot(ref1[k], ref1[k]);
+            vec4 v0 = srcQuad(c, self + j * SRC_STRIDE, at.x) - pivot[c];
+            vec2 v1 = srcQuad(c, self + j * SRC_STRIDE, at.x + 2).zw - pivot[c];
+            s1[c] += dot(v0, vec4(1.0)) + v1.x + v1.y;
+            s2[c] += dot(v0, v0) + dot(v1, v1);
+            sum0[c * PATCH + j] = v0;
+            sum1[c * PATCH + j] = v1;
         }
     }
 
@@ -200,8 +190,8 @@ void main()
                 vec2 v1 = srcQuad(c, row + j * SRC_STRIDE, q.x + 2).zw - pivot[c];
                 s1[c] += dot(v0, vec4(1.0)) + v1.x + v1.y;
                 s2[c] += dot(v0, v0) + dot(v1, v1);
-                sum0[k] += w * (v0 - ref0[k]);
-                sum1[k] += w * (v1 - ref1[k]);
+                sum0[k] += w * v0;
+                sum1[k] += w * v1;
             }
     }
 
@@ -211,11 +201,15 @@ void main()
     float var  = 0.0;
     [[unroll]] for (int c = 0; c < NLM_CHANNELS; ++c) {
         [[unroll]] for (int j = 0; j < PATCH; ++j) {
-            int k = c * PATCH + j;
-            int o = (p * NLM_CHANNELS + c) * 18 + j * 3;
-            est.v[o]     = packHalf2x16(sum0[k].xy * norm);
-            est.v[o + 1] = packHalf2x16(sum0[k].zw * norm);
-            est.v[o + 2] = packHalf2x16(sum1[k] * norm);
+            // Kept as the difference to the noisy patch, which half floats
+            // hold precisely.
+            int  k  = c * PATCH + j;
+            int  o  = estWord(py, px, c, j);
+            vec4 e0 = sum0[k] * norm - (srcQuad(c, self + j * SRC_STRIDE, at.x) - pivot[c]);
+            vec2 e1 = sum1[k] * norm - (srcQuad(c, self + j * SRC_STRIDE, at.x + 2).zw - pivot[c]);
+            est.v[o]     = packHalf2x16(e0.xy);
+            est.v[o + 1] = packHalf2x16(e0.zw);
+            est.v[o + 2] = packHalf2x16(e1);
         }
         float mean = s1[c] * inv;
         flt.v[p * 4 + 1 + c] = pivot[c] + mean;

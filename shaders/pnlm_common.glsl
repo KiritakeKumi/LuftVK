@@ -58,6 +58,13 @@ const int PATCH      = 6;
 const int STEP       = 3;
 const int BLOCK_SIDE = 7;
 
+// Words of the estimates: one line per pixel row of the patches, so that the
+// merge reads them in order.
+int estWord(int patchRow, int px, int c, int j)
+{
+    return (((patchRow % EST_ROWS) * NLM_CHANNELS + c) * PATCH + j) * (PATCHES_X * 3) + px * 3;
+}
+
 int slotOf(int t) { return (pc.slotBase + t) % SLOTS; }
 
 #define SRC_SHIFT ((SMP_FLOAT == 1) ? 0 : ((SMP_FLOAT == 2 || SMP_BITS > 8) ? 1 : 2))
