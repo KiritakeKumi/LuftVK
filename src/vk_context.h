@@ -23,6 +23,7 @@ struct DeviceCaps {
     uint32_t    deviceId          = 0;
     uint32_t    driverVersion     = 0;
     uint32_t    apiVersion        = 0;
+    VkDriverId  driverId          = {};
     VkPhysicalDeviceType deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER;
 
     uint32_t maxComputeSharedMemorySize     = 16384;
@@ -31,14 +32,21 @@ struct DeviceCaps {
     uint32_t maxStorageBufferRange          = 134217728u;
     uint32_t maxPerStageStorageBuffers      = 4;
     VkDeviceSize minStorageBufferOffsetAlignment = 256;
-    uint32_t subgroupSize                   = 32;
+    uint32_t subgroupSize                   = 32;   // corrected where the driver is wrong
     float    timestampPeriod                = 0.0f;
     uint32_t timestampValidBits             = 0;
     bool     timestampComputeAndGraphics    = false;
     bool     unifiedMemory                  = false;
 
-    // Imagination, and Moore Threads whose GPUs are built on the same cores.
-    bool isPowerVR() const { return vendorId == 0x1010 || vendorId == 0x1ed5; }
+    // Imagination, whose driver other vendors ship under their own ids, and
+    // XDX and Moore Threads whose GPUs are built on the same cores. Subgroups are 32
+    // wide on Rogue and 128 on Volcanic.
+    bool isPowerVR() const
+    {
+        return vendorId == 0x1010 || vendorId == 0x1ed5 || vendorId == 0x1eed ||
+               driverId == VK_DRIVER_ID_IMAGINATION_PROPRIETARY ||
+               driverId == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA;
+    }
 };
 
 class VkContext {

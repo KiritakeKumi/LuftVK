@@ -279,6 +279,9 @@ std::unique_ptr<VkContext> VkContext::create(int deviceId, const std::string &de
 
     VkPhysicalDeviceSubgroupProperties subgroup{};
     subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceDriverProperties driver{};
+    driver.sType   = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    subgroup.pNext = &driver;
     VkPhysicalDeviceProperties2 props2{};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props2.pNext = &subgroup;
@@ -290,6 +293,7 @@ std::unique_ptr<VkContext> VkContext::create(int deviceId, const std::string &de
     c.deviceId      = props2.properties.deviceID;
     c.driverVersion = props2.properties.driverVersion;
     c.apiVersion    = props2.properties.apiVersion;
+    c.driverId      = driver.driverID;
     c.deviceType    = props2.properties.deviceType;
     c.driverVersionStr = driverVersionString(c.vendorId, c.driverVersion);
 
@@ -303,6 +307,9 @@ std::unique_ptr<VkContext> VkContext::create(int deviceId, const std::string &de
     c.maxPerStageStorageBuffers      = lim.maxPerStageDescriptorStorageBuffers;
     c.minStorageBufferOffsetAlignment = lim.minStorageBufferOffsetAlignment;
     c.subgroupSize                   = subgroup.subgroupSize ? subgroup.subgroupSize : 32;
+    // Imagination's driver reports 1 for some Rogue GPUs, which are 32 wide.
+    if (c.isPowerVR() && c.subgroupSize < 32)
+        c.subgroupSize = 32;
     c.timestampPeriod                = lim.timestampPeriod;
     c.timestampComputeAndGraphics    = lim.timestampComputeAndGraphics == VK_TRUE;
     c.timestampValidBits             = pickedQueueProps.timestampValidBits;

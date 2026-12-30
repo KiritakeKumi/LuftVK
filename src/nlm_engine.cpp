@@ -302,11 +302,12 @@ bool NlmEngine::chooseTile(std::string &err)
     } else {
         tile_.y = 32;
         if (caps.isPowerVR()) {
-            // Measured on an MTT S30. It runs 128 invocations as one task, two
-            // or four of them share the cost of a tile's apron, and workgroup
-            // memory gets slow past 4 KiB: this stays below for s <= 4.
+            // Measured on an MTT S30. It runs a subgroup of 128 invocations as
+            // one task, two or four of them share the cost of a tile's apron,
+            // and workgroup memory gets slow past 4 KiB: this stays below for
+            // s <= 4. Rogue gets as many tasks of its 32; not measured.
             tile_.x = p_.s <= 4 ? 8 : 16;
-            tile_.invocations = 32 * tile_.x;
+            tile_.invocations = (int)std::min(caps.subgroupSize, 128u) * tile_.x / 4;
         } else {
             tile_.x = 16;
             tile_.invocations = 256;
